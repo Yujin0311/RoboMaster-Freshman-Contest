@@ -20,7 +20,7 @@ class _OpticalParameters:
     camera_index: int = 1
     frame_width: int = _IMAGE_SIZE[0]
     frame_height: int = _IMAGE_SIZE[1]
-    # 2026-12-01 15:26 补拍批次：11×8 内角点，格子边长 0.02 m。
+    # 2026-12-01 15:46 批次：18 张有效照片，RMS 0.137417 px；11×8 内角点，格子边长 0.02 m。
     # 与去畸变模块共同读取完整精度参数，输出保持原 K。
     fx: float = float(_MATRIX[0, 0])
     fy: float = float(_MATRIX[1, 1])

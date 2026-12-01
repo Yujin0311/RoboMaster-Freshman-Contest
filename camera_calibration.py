@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 
-CALIBRATION_PATH = Path(__file__).resolve().parent / 'calibration_20261201_1526' / 'calibration.npz'
+CALIBRATION_PATH = Path(__file__).resolve().parent / 'calibration_20261201_1546' / 'calibration.npz'
 
 
 def load_calibration(path=CALIBRATION_PATH):

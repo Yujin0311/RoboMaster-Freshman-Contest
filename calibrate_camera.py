@@ -29,7 +29,7 @@ def main():
     parser.add_argument('--cols', type=int, default=11, help='横向内角点数，不是格子数')
     parser.add_argument('--rows', type=int, default=8, help='纵向内角点数')
     parser.add_argument('--square-size', type=float, default=0.02, help='格子边长（米）；当前标定板为 0.02 m')
-    parser.add_argument('--output', type=Path, default=ROOT / 'calibration_20261201_1526')
+    parser.add_argument('--output', type=Path, default=ROOT / 'calibration_candidate')
     args = parser.parse_args()
     if args.cols < 3 or args.rows < 3 or (args.square_size is not None and
             (not np.isfinite(args.square_size) or args.square_size <= 0)):
