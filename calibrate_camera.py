@@ -1,117 +1,116 @@
-"""用棋盘格照片标定单目相机。棋盘格尺寸填写内角点数量。"""
+"""用本目录棋盘格照片标定并批量去畸变（8×6 格子，边长 2.5 cm）。"""
 
 import argparse
+import json
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 
+ROOT = Path(__file__).resolve().parent
+
+
 def read_image(path):
-    # imdecode 支持 Windows 中文路径。
     return cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def write_image(path, frame):
+    ok, data = cv2.imencode(path.suffix, frame)
+    if not ok:
+        raise RuntimeError(f"图像编码失败：{path}")
+    data.tofile(str(path))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--images", type=Path, required=True, help="标定照片文件夹")
-    parser.add_argument("--cols", type=int, required=True, help="每行内角点数量")
-    parser.add_argument("--rows", type=int, required=True, help="每列内角点数量")
-    parser.add_argument("--square-size", type=float, default=0.02, help="格子边长，单位米，默认 0.02")
-    parser.add_argument("--output", type=Path, default=Path("calibration_result"), help="结果文件夹")
+    parser.add_argument('--images', type=Path, default=ROOT)
+    parser.add_argument('--pattern', default='WIN_20261201_*.jpg', help='只处理匹配的照片')
+    parser.add_argument('--cols', type=int, default=7, help='横向内角点数，不是格子数')
+    parser.add_argument('--rows', type=int, default=5, help='纵向内角点数')
+    parser.add_argument('--square-size', type=float, default=0.025, help='格子边长（米）')
+    parser.add_argument('--output', type=Path, default=ROOT / 'calibration_20261201')
     args = parser.parse_args()
-    if args.cols < 3 or args.rows < 3 or args.square_size <= 0:
-        parser.error("内角点行列数至少为 3，格子边长必须大于 0。")
-    if not args.images.is_dir():
-        parser.error(f"照片文件夹不存在：{args.images}")
-
-    extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
-    paths = sorted(p for p in args.images.iterdir() if p.suffix.lower() in extensions)
+    if args.cols < 3 or args.rows < 3 or not np.isfinite(args.square_size) or args.square_size <= 0:
+        parser.error('内角点数量至少为 3，边长必须是有限正数')
+    paths = sorted(args.images.glob(args.pattern))
     if not paths:
-        parser.error("照片文件夹中没有支持的图片。")
-    args.output.mkdir(parents=True, exist_ok=True)
-    corner_dir = args.output / "corners"
-    corner_dir.mkdir(exist_ok=True)
-
+        parser.error('没有匹配的标定照片')
+    for name in ('corners', 'undistorted', 'comparison'):
+        (args.output / name).mkdir(parents=True, exist_ok=True)
     pattern = (args.cols, args.rows)
-    # 棋盘平面 Z=0；三维坐标单位为米。
-    board = np.zeros((args.rows * args.cols, 3), np.float32)
-    board[:, :2] = np.mgrid[0:args.cols, 0:args.rows].T.reshape(-1, 2)
-    board *= args.square_size
-    object_points, image_points, used_paths = [], [], []
+    board = np.zeros((args.cols * args.rows, 3), np.float32)
+    board[:, :2] = np.mgrid[0:args.cols, 0:args.rows].T.reshape(-1, 2) * args.square_size
+    objects, observations, used, rejected = [], [], [], []
     image_size = None
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.001)
-
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 100, 0.0001)
     for path in paths:
         frame = read_image(path)
         if frame is None:
-            print(f"跳过无法读取的图片：{path.name}")
+            rejected.append({'file': path.name, 'reason': '无法读取'})
             continue
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         size = (gray.shape[1], gray.shape[0])
         if image_size is not None and size != image_size:
-            parser.error(f"图片分辨率不一致：{path.name} 为 {size}，此前为 {image_size}。请使用同分辨率原图。")
+            parser.error(f'照片分辨率不一致：{path.name}，{size} != {image_size}')
         image_size = size
         found, corners = cv2.findChessboardCornersSB(
-            gray, pattern, flags=cv2.CALIB_CB_NORMALIZE_IMAGE
-        )
+            gray, pattern, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)
         if not found:
             found, corners = cv2.findChessboardCorners(
-                gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
-            )
+                gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE)
             if found:
-                corners = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+                corners = cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1), criteria)
         if not found:
-            print(f"未找到完整棋盘：{path.name}")
+            rejected.append({'file': path.name, 'reason': '未检测到完整棋盘'})
+            print(f'SKIP {path.name}', flush=True)
             continue
-        object_points.append(board.copy())
-        image_points.append(corners)
-        used_paths.append(path)
+        objects.append(board.copy())
+        observations.append(corners)
+        used.append(path)
         cv2.drawChessboardCorners(frame, pattern, corners, True)
-        preview = corner_dir / f"{len(used_paths):03d}_{path.stem}.jpg"
-        ok, encoded = cv2.imencode(".jpg", frame)
-        if ok:
-            encoded.tofile(str(preview))
-        print(f"检测成功：{path.name}")
-
-    if len(used_paths) < 3:
-        parser.error(f"仅 {len(used_paths)} 张图片检测成功，至少需要 3 张；建议拍摄 15–25 张不同姿态的照片。")
-    if len(used_paths) < 10:
-        print("提醒：有效照片少于 10 张，建议增加不同角度和位置的照片。")
-
+        write_image(args.output / 'corners' / path.name, frame)
+        print(f'OK {path.name}', flush=True)
+    if len(used) < 3:
+        parser.error(f'仅 {len(used)} 张有效照片，至少需要 3 张')
     rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
-        object_points, image_points, image_size, None, None
-    )
+        objects, observations, image_size, None, None, criteria=criteria)
     errors = []
-    for path, obj, observed, rotation, translation in zip(
-        used_paths, object_points, image_points, rvecs, tvecs
-    ):
-        projected, _ = cv2.projectPoints(obj, rotation, translation, matrix, distortion)
-        error = float(np.sqrt(np.mean(np.sum((observed - projected) ** 2, axis=2))))
-        errors.append(error)
-        print(f"重投影 RMS：{path.name}: {error:.4f} 像素")
+    for obj, corners, rvec, tvec in zip(objects, observations, rvecs, tvecs):
+        projected, _ = cv2.projectPoints(obj, rvec, tvec, matrix, distortion)
+        residual = corners.reshape(-1, 2) - projected.reshape(-1, 2)
+        errors.append(float(np.sqrt(np.mean(np.sum(residual ** 2, axis=1)))))
+    np.savez(args.output / 'calibration.npz', camera_matrix=matrix,
+             dist_coeffs=distortion, image_size=np.array(image_size),
+             square_size_m=args.square_size, board_inner_corners=np.array(pattern),
+             rms_px=rms, per_image_rms_px=np.array(errors),
+             image_files=np.array([p.name for p in used]),
+             rvecs=np.asarray(rvecs), tvecs_m=np.asarray(tvecs))
+    report = dict(image_size=list(image_size), board_squares=[args.cols + 1, args.rows + 1],
+                  board_inner_corners=list(pattern), square_size_m=args.square_size,
+                  total_images=len(paths), used_images=len(used), rejected_images=rejected,
+                  rms_px=rms, fx=float(matrix[0, 0]), fy=float(matrix[1, 1]),
+                  cx=float(matrix[0, 2]), cy=float(matrix[1, 2]),
+                  camera_matrix=matrix.tolist(),
+                  distortion=dict(zip(('k1', 'k2', 'p1', 'p2', 'k3'), distortion.ravel().tolist())),
+                  per_image_rms_px=dict(zip([p.name for p in used], errors)),
+                  undistortion='保留原 K 和原图尺寸，不裁剪；黑边属于正常映射边界')
+    (args.output / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    # 输出使用原内参 K，后续测距与像素坐标都对应同一矩阵。
+    map_x, map_y = cv2.initUndistortRectifyMap(matrix, distortion, None, matrix, image_size, cv2.CV_32FC1)
+    for path in paths:
+        frame = read_image(path)
+        if frame is None:
+            continue
+        corrected = cv2.remap(frame, map_x, map_y, cv2.INTER_LINEAR)
+        write_image(args.output / 'undistorted' / path.name, corrected)
+        comparison = np.hstack((frame, corrected))
+        cv2.putText(comparison, 'Original', (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        cv2.putText(comparison, 'Undistorted (same K)', (image_size[0] + 20, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        write_image(args.output / 'comparison' / path.name, comparison)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
-    result = args.output / "calibration.npz"
-    np.savez(
-        result,
-        camera_matrix=matrix,
-        dist_coeffs=distortion,
-        image_size=np.array(image_size),
-        square_size_m=args.square_size,
-        board_inner_corners=np.array(pattern),
-        rms_px=rms,
-        per_image_rms_px=np.array(errors),
-        image_files=np.array([str(p) for p in used_paths]),
-        rvecs=np.asarray(rvecs),
-        tvecs_m=np.asarray(tvecs),
-    )
-    print(f"\n有效照片：{len(used_paths)} 张，图像尺寸（宽、高）：{image_size}")
-    print(f"总体重投影 RMS：{rms:.4f} 像素")
-    print("相机内参矩阵 K：\n", matrix)
-    print("畸变系数 [k1, k2, p1, p2, k3]：\n", distortion.ravel())
-    print(f"结果已保存：{result.resolve()}")
-    print(f"角点检查图：{corner_dir.resolve()}")
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
