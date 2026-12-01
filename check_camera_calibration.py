@@ -36,15 +36,17 @@ def main():
     errors = np.array(list(report['per_image_rms_px'].values()))
     # 每张照片的角点数量相同，因此总体 RMS 等于逐张 RMS 的平方均值开根号。
     np.testing.assert_allclose(np.sqrt(np.mean(errors ** 2)), report['rms_px'], atol=1e-5)
-    root = Path(__file__).resolve().parent
-    for path in sorted(root.glob('WIN_20261201_*.jpg')):
+    root = Path(report['source_images_dir'])
+    paths = sorted(root.glob(report['source_pattern']))
+    assert len(paths) == report['total_images'] and paths, '标定原图缺失，不能跳过图像检查'
+    for path in paths:
         frame = read_image(path)
         actual = corrector.apply(frame)
         reference = cv2.undistort(frame, k, corrector.distortion, None, k)
         assert actual.shape == frame.shape
         assert np.abs(actual.astype(float) - reference.astype(float)).mean() < 0.1
         assert read_image(CALIBRATION_PATH.parent / 'undistorted' / path.name) is not None
-    print(f'PASS: {len(errors)} images, geometry, RMS, scaled K, shared config, OpenCV reference')
+    print(f'PASS: {len(errors)} calibration views, {len(paths)} images checked, geometry, RMS, scaled K, shared config, OpenCV reference')
 
 
 if __name__ == '__main__':

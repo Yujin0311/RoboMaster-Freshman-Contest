@@ -1,4 +1,4 @@
-"""用本目录棋盘格照片标定并批量去畸变（8×6 格子，边长 2.5 cm）。"""
+"""用标定图片目录的棋盘格照片标定并去畸变；行列数填写内角点数量。"""
 
 import argparse
 import json
@@ -24,14 +24,15 @@ def write_image(path, frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--images', type=Path, default=ROOT)
+    parser.add_argument('--images', type=Path, default=ROOT / '标定图片')
     parser.add_argument('--pattern', default='WIN_20261201_*.jpg', help='只处理匹配的照片')
-    parser.add_argument('--cols', type=int, default=7, help='横向内角点数，不是格子数')
-    parser.add_argument('--rows', type=int, default=5, help='纵向内角点数')
-    parser.add_argument('--square-size', type=float, default=0.025, help='格子边长（米）')
-    parser.add_argument('--output', type=Path, default=ROOT / 'calibration_20261201')
+    parser.add_argument('--cols', type=int, default=11, help='横向内角点数，不是格子数')
+    parser.add_argument('--rows', type=int, default=8, help='纵向内角点数')
+    parser.add_argument('--square-size', type=float, default=0.02, help='格子边长（米）；当前标定板为 0.02 m')
+    parser.add_argument('--output', type=Path, default=ROOT / 'calibration_20261201_1526')
     args = parser.parse_args()
-    if args.cols < 3 or args.rows < 3 or not np.isfinite(args.square_size) or args.square_size <= 0:
+    if args.cols < 3 or args.rows < 3 or (args.square_size is not None and
+            (not np.isfinite(args.square_size) or args.square_size <= 0)):
         parser.error('内角点数量至少为 3，边长必须是有限正数')
     paths = sorted(args.images.glob(args.pattern))
     if not paths:
@@ -40,7 +41,7 @@ def main():
         (args.output / name).mkdir(parents=True, exist_ok=True)
     pattern = (args.cols, args.rows)
     board = np.zeros((args.cols * args.rows, 3), np.float32)
-    board[:, :2] = np.mgrid[0:args.cols, 0:args.rows].T.reshape(-1, 2) * args.square_size
+    board[:, :2] = np.mgrid[0:args.cols, 0:args.rows].T.reshape(-1, 2) * (args.square_size or 1.0)
     objects, observations, used, rejected = [], [], [], []
     image_size = None
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 100, 0.0001)
@@ -80,13 +81,18 @@ def main():
         projected, _ = cv2.projectPoints(obj, rvec, tvec, matrix, distortion)
         residual = corners.reshape(-1, 2) - projected.reshape(-1, 2)
         errors.append(float(np.sqrt(np.mean(np.sum(residual ** 2, axis=1)))))
+    length_metadata = ({'square_size_m': args.square_size, 'tvecs_m': np.asarray(tvecs)}
+                       if args.square_size is not None else
+                       {'square_size_board_units': 1.0, 'tvecs_board_units': np.asarray(tvecs)})
     np.savez(args.output / 'calibration.npz', camera_matrix=matrix,
              dist_coeffs=distortion, image_size=np.array(image_size),
-             square_size_m=args.square_size, board_inner_corners=np.array(pattern),
+             board_inner_corners=np.array(pattern),
              rms_px=rms, per_image_rms_px=np.array(errors),
              image_files=np.array([p.name for p in used]),
-             rvecs=np.asarray(rvecs), tvecs_m=np.asarray(tvecs))
-    report = dict(image_size=list(image_size), board_squares=[args.cols + 1, args.rows + 1],
+             rvecs=np.asarray(rvecs), **length_metadata)
+    report = dict(source_images_dir=str(args.images.resolve()), source_pattern=args.pattern,
+                  length_unit='m' if args.square_size is not None else 'board_square',
+                  image_size=list(image_size), board_squares=[args.cols + 1, args.rows + 1],
                   board_inner_corners=list(pattern), square_size_m=args.square_size,
                   total_images=len(paths), used_images=len(used), rejected_images=rejected,
                   rms_px=rms, fx=float(matrix[0, 0]), fy=float(matrix[1, 1]),
