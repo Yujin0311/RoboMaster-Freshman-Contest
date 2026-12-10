@@ -347,4 +347,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from race_main import main as race_main
+    race_main()
