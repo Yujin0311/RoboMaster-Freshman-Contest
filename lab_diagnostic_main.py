@@ -3,11 +3,12 @@
 运行：python lab_diagnostic_main.py
 按 m 查看红黄掩膜，按 s 保存读数，按 q 退出。
 依赖同目录的 main.py、diagnostic_main.py 和 optical_config.py。
-检测规则和相机去畸变沿用现有程序；红黄分别使用 LAB 专用实测修正。
+允许红黄矩形和画面边缘的裁切目标；红黄分别使用 LAB 专用实测修正。
 LAB 阈值为初始参考值，现场通过滑条调整；不会写回 HSV 版。
 """
 
 from collections import deque
+import os
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -18,11 +19,11 @@ import numpy as np
 import main as vision
 from diagnostic_main import (
     STABILITY_WINDOW,
-    detect_with_sides,
     measure as measure_base,
     save_readings,
 )
 from optical_config import get_parameters
+from camera_calibration import FrameUndistorter
 
 
 VIDEO_WINDOW = "LAB Distance Diagnostics"
@@ -33,6 +34,44 @@ TEXT_SCALE = 1.4
 TEXT_THICKNESS = 2
 # 仅降低画面和数字刷新频率，持续采集并计算，避免等待导致摄像头缓冲积压。
 DISPLAY_FPS = 5.0
+LAB_MIN_ASPECT_RATIO = 0.15  # 允许只露出一部分的窄矩形，仍排除细线。
+LAB_MIN_RECT_FILL = 0.80
+
+
+def detect_with_sides(mask):
+    """LAB 独立筛选矩形；裁切后的凸多边形也可被检测。"""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        area = cv2.contourArea(contour)
+        if area < vision.MIN_CONTOUR_AREA:
+            break
+        rect = cv2.minAreaRect(contour)
+        short_side, long_side = sorted(rect[1])
+        if short_side <= 0 or short_side / long_side < LAB_MIN_ASPECT_RATIO:
+            continue
+        if area / (short_side * long_side) < LAB_MIN_RECT_FILL:
+            continue
+        polygon = cv2.approxPolyDP(
+            contour, vision.POLYGON_EPSILON_RATIO * cv2.arcLength(contour, True), True
+        )
+        box = np.rint(cv2.boxPoints(rect)).astype(np.int32)
+        clipped = touches_frame_border(box, mask.shape)
+        if not cv2.isContourConvex(polygon) or not (4 <= len(polygon) <= (6 if clipped else 4)):
+            continue
+        # 完整正方形沿用两边平均；俯视呈矩形时用长边，避免短边缩短放大距离。
+        width_px = ((short_side + long_side) / 2.0
+                    if short_side / long_side >= vision.MIN_ASPECT_RATIO else long_side)
+        return vision.Detection(area, width_px, box), short_side, long_side
+    return None
+
+
+def touches_frame_border(box, shape):
+    """外接框碰到画面边界时，保守地认为完整尺寸未知。"""
+    height, width = shape[:2]
+    margin = vision.FRAME_BORDER_MARGIN
+    return bool(np.any(box[:, 0] <= margin) or np.any(box[:, 1] <= margin)
+                or np.any(box[:, 0] >= width - 1 - margin)
+                or np.any(box[:, 1] >= height - 1 - margin))
 
 # LAB 红色专用表：（本次修改前的最终显示，实际距离），单位 cm。
 # 边界锚点保留原显示 80 cm 及以内、98.5 cm 及以外的结果。
@@ -127,6 +166,17 @@ def correct_lab_yellow_distance(distance_cm):
 
 def measure(frame, color, result, parameters, final_history, raw_history, widths):
     """分别完成红黄 LAB 修正，再做平滑；Raw 始终保持原始测距结果。"""
+    detection, short_side, long_side = result
+    if touches_frame_border(detection.box, frame.shape):
+        for history in (final_history, raw_history, widths):
+            history.clear()
+        cv2.polylines(frame, [detection.box], True, vision.BOX_COLORS[color], 2, cv2.LINE_AA)
+        return {
+            "color": color, "short_px": short_side, "long_px": long_side,
+            "mean_px": detection.width_px, "width_std_px": 0.0,
+            "stability_samples": 0, "raw_now_cm": None, "raw_avg_cm": None,
+            "final_now_cm": None, "final_avg_cm": None,
+        }
     if color not in ("Red", "Yellow"):
         return measure_base(
             frame, color, result, parameters, final_history, raw_history, widths
@@ -177,6 +227,9 @@ def draw_measurement(frame, color, reading, y):
     if reading is None:
         draw_text(frame, f"{color}: Target Not Found", 16, y, ink)
         return
+    if reading["raw_now_cm"] is None:
+        draw_text(frame, f"{color}: Partial target detected | Distance unavailable", 16, y, ink)
+        return
     final_now = reading["final_now_cm"]
     final_avg = reading["final_avg_cm"]
     final_text = (
@@ -187,7 +240,7 @@ def draw_measurement(frame, color, reading, y):
         f"{color} | Raw now/avg: {reading['raw_now_cm']:.2f}/{reading['raw_avg_cm']:.2f} cm",
         final_text,
         f"Sides: {reading['short_px']:.2f}, {reading['long_px']:.2f} px"
-        f" | Mean: {reading['mean_px']:.2f} px",
+        f" | Used: {reading['mean_px']:.2f} px",
         f"Width std ({reading['stability_samples']} frames): {reading['width_std_px']:.3f} px",
     )
     for index, line in enumerate(lines):
@@ -196,8 +249,10 @@ def draw_measurement(frame, color, reading, y):
 
 def main():
     parameters = get_parameters()
-    calibration = vision.load_calibration()
-    camera = cv2.VideoCapture(parameters.camera_index)
+    calibration = FrameUndistorter()
+    # 与 Windows 设备枚举保持一致，默认使用 Integrated Webcam。
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    camera = cv2.VideoCapture(parameters.camera_index, backend)
     log_path = Path(__file__).resolve().parent / (
         f"lab_diagnostic_readings_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
     )
@@ -228,6 +283,8 @@ def main():
         print("黄色 LAB 修正最远实测点为 98 cm，超过该距离的精度未经验证。")
         print("按 m 查看掩膜，按 s 保存读数，按 q 退出。")
         print("红黄阈值分别参考已提供样图，请按 m 检查现场掩膜是否贴合真实边缘。")
+        print("支持红黄矩形和边缘裁切目标；裁切目标只显示检测框，不输出距离。")
+        print("完整矩形按俯视正方体假设使用长边测距；倾斜明显时需重新验证精度。")
         while True:
             ok, frame = camera.read()
             if not ok or frame is None:
@@ -243,14 +300,17 @@ def main():
                         history.clear()
             if current_size != frame_size:
                 print(f"实际采集尺寸：{width}×{height}，请求尺寸：{expected_size}")
-                if current_size != expected_size:
-                    print("[警告] 实际尺寸与配置不一致，距离不能用于验证标定精度。")
+                matrix = calibration.matrix_for_size(current_size)
+                parameters = get_parameters({
+                    'frame_width': width, 'frame_height': height,
+                    'fx': float(matrix[0, 0]), 'fy': float(matrix[1, 1]),
+                    'cx': float(matrix[0, 2]), 'cy': float(matrix[1, 2]),
+                    'focal_length_px': float(matrix[1, 1]),
+                }, base=parameters)
             frame_size = current_size
             previous_bounds = bounds
 
-            if calibration is not None:
-                matrix, distortion = calibration
-                frame = cv2.undistort(frame, matrix, distortion, None, matrix)
+            frame = calibration.apply(frame)
             masks = get_lab_masks(frame, kernel, bounds)
             readings = {}
             for color, prefix in (("Red", "R"), ("Yellow", "Y")):

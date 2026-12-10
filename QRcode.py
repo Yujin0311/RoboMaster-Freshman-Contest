@@ -28,6 +28,8 @@ import time
 
 import cv2
 
+from camera_calibration import FrameUndistorter
+
 
 def configure_console():
     """尽可能让终端正常显示中文等 Unicode 字符。"""
@@ -42,14 +44,15 @@ def configure_console():
 
 def open_camera(index):
     """打开指定摄像头，Windows 下提供备用后端。"""
-    camera = cv2.VideoCapture(index)
+    backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
+    camera = cv2.VideoCapture(index, backend)
     if camera.isOpened():
         return camera
 
     camera.release()
 
     if platform.system() == "Windows":
-        camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        camera = cv2.VideoCapture(index)
         if camera.isOpened():
             return camera
         camera.release()
@@ -169,7 +172,10 @@ def run(camera_index, cooldown):
     last_warning = float("-inf")
 
     try:
+        undistorter = FrameUndistorter()
         camera = open_camera(camera_index)
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, undistorter.image_size[0])
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, undistorter.image_size[1])
         detector = cv2.QRCodeDetector()
 
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
@@ -202,6 +208,7 @@ def run(camera_index, cooldown):
                 continue
 
             read_failures = 0
+            frame = undistorter.apply(frame)
             now = time.monotonic()
             texts, outlines = [], []
 
@@ -261,8 +268,8 @@ def main():
     parser.add_argument(
         "--camera",
         type=int,
-        default=0,
-        help="摄像头编号，默认 0。",
+        default=1,
+        help="摄像头编号，默认 1（USB 摄像头 Integrated Webcam）。",
     )
     parser.add_argument(
         "--cooldown",

@@ -1,42 +1,46 @@
-"""HSV 蓝色物料摄像头实时识别及三维投影模拟。依赖：opencv-python、numpy。
+"""LAB 三色哑铃物块摄像头实时识别及三维投影模拟。依赖：opencv-python、numpy。
 
 运行：python color_recognition_demo.py
 指定摄像头：python color_recognition_demo.py --camera 1
 模拟测试：python color_recognition_demo.py --simulate --no-gui
-坐标单位为 mm；OpenCV HSV 范围为 H:0~179，S/V:0~255。
+坐标单位为 mm；OpenCV LAB 范围为 L/a/b:0~255（a、b 中性值为 128）。
 """
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from camera_calibration import FrameUndistorter
+
 
 class ColorDetector:
-    LABELS = {"A": "深蓝色", "B": "标准蓝", "C": "浅蓝色"}
+    LABELS = {"A": "深蓝色", "B": "浅蓝色", "C": "绿色"}
     DRAW_COLORS = {"A": (0, 180, 255), "B": (0, 255, 0), "C": (255, 0, 255)}
 
     def __init__(self, min_area=30):
-        # V 分段互不重叠，避免一个像素被同时归入多个类别。
-        # 浅蓝通常具有更高 V；S 不必比标准蓝高，因此允许中等饱和度。
-        self.hsv_ranges = {
-            "A": (np.array([100, 100, 25], np.uint8),
-                  np.array([130, 255, 100], np.uint8)),
-            "B": (np.array([100, 100, 101], np.uint8),
-                  np.array([130, 255, 190], np.uint8)),
-            "C": (np.array([100, 70, 191], np.uint8),
-                  np.array([130, 255, 255], np.uint8)),
+        # OpenCV uint8 LAB：L 为明度，a/b 以 128 为中性点。
+        # 蓝色 b 偏低，绿色 a 偏低；蓝色再按 L 分成深蓝和标准蓝。
+        # 默认值仅作起点，应在固定曝光和白平衡下对实物取样校准。
+        self.lab_ranges = {
+            "A": (np.array([15, 135, 35], np.uint8),
+                  np.array([89, 205, 115], np.uint8)),
+            "B": (np.array([90, 130, 20], np.uint8),
+                  np.array([230, 210, 115], np.uint8)),
+            "C": (np.array([35, 25, 135], np.uint8),
+                  np.array([245, 115, 235], np.uint8)),
         }
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self.min_area = min_area
 
-    def classify_color(self, hsv_value):
-        value = np.asarray(hsv_value, dtype=float)
+    def classify_color(self, lab_value):
+        value = np.asarray(lab_value, dtype=float)
         if value.shape != (3,) or not np.isfinite(value).all():
-            raise ValueError("hsv_value 必须是包含 H、S、V 的三个有限数值")
-        for label, (lower, upper) in self.hsv_ranges.items():
+            raise ValueError("lab_value 必须是包含 L、a、b 的三个有限数值")
+        for label, (lower, upper) in self.lab_ranges.items():
             if np.all(value >= lower) and np.all(value <= upper):
                 return label
         return "Unknown"
@@ -45,18 +49,52 @@ class ColorDetector:
         if (image is None or image.dtype != np.uint8 or image.ndim != 3
                 or image.shape[2] != 3 or image.size == 0):
             raise ValueError("image 必须是非空 uint8 BGR 三通道图像")
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
         results = {}
-        for label, (lower, upper) in self.hsv_ranges.items():
-            mask = cv2.inRange(hsv, lower, upper)
+        for label, (lower, upper) in self.lab_ranges.items():
+            mask = cv2.inRange(lab, lower, upper)
             # 开运算：先腐蚀后膨胀，去掉孤立噪声；闭运算填小孔。
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.kernel)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.kernel)
             contours, _ = cv2.findContours(
                 mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            contours = [c for c in contours if cv2.contourArea(c) >= self.min_area]
+            contours = [c for c in contours
+                        if cv2.contourArea(c) >= self.min_area and self.is_dumbbell(c)]
             results[label] = {"mask": mask, "contours": contours}
         return results
+
+    @staticmethod
+    def is_dumbbell(contour):
+        """沿最小外接矩形长轴测量轮廓：两端宽、中间窄，允许旋转和透视。
+
+        适用于图片所示侧视物块；端面朝向相机或严重遮挡时可能无法识别。
+        """
+        (_, _), (w, h), _ = cv2.minAreaRect(contour)
+        if min(w, h) < 4 or not 1.25 <= max(w, h) / min(w, h) <= 4.5:
+            return False
+        # 填充后再投影，避免轮廓点密度影响宽度统计。
+        x, y, bw, bh = cv2.boundingRect(contour)
+        local = contour - np.array([[[x, y]]], dtype=contour.dtype)
+        silhouette = np.zeros((bh, bw), np.uint8)
+        cv2.drawContours(silhouette, [local], -1, 255, cv2.FILLED)
+        yy, xx = np.nonzero(silhouette)
+        points = np.column_stack((xx, yy)).astype(float)
+        centered = points - points.mean(axis=0)
+        _, axes = np.linalg.eigh(centered.T @ centered)
+        along = centered @ axes[:, 1]
+        across = centered @ axes[:, 0]
+        span = np.ptp(along)
+        if span < 8:
+            return False
+        widths = []
+        for low, high in ((0.06, 0.28), (0.38, 0.62), (0.72, 0.94)):
+            strip = across[(along >= along.min() + low * span)
+                           & (along <= along.min() + high * span)]
+            if len(strip) < 3:
+                return False
+            widths.append(np.ptp(strip) + 1)
+        left, middle, right = widths
+        return min(left, right) >= 1.08 * middle and min(left, right) / max(left, right) >= 0.5
 
     def visualize(self, image, results=None):
         output = image.copy()
@@ -122,10 +160,10 @@ class RobustnessTester:
         角度是视线与相机光轴夹角，材质假定朝向相机；不是任意表面姿态。
         """
         references = self.detector.detect(image)
-        reference_hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        reference_lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
         materials = {}
         for label, item in references.items():
-            pixels = reference_hsv[item["mask"] > 0]
+            pixels = reference_lab[item["mask"] > 0]
             if len(pixels) == 0:
                 raise ValueError(f"参考图中未找到类别 {label} 的材质样本")
             materials[label] = np.median(pixels, axis=0)
@@ -160,20 +198,23 @@ class RobustnessTester:
                            * (0.96 + 0.04 * np.cos(angle)), 0.82, 1.10)
             radius = max(5, int(self.camera_matrix[0, 0] * 90 / cam[2]))
             print(f"  离轴角={np.degrees(angle):.2f} 度, 光照系数={gain:.3f}")
-            for label, base_hsv in materials.items():
+            for label, base_lab in materials.items():
                 frame = np.full_like(image, 38)
                 # 固定物理尺寸对应的像素尺寸随深度变化。
-                half_w = max(4, int(radius * np.cos(angle)))
+                half_w = max(4, int(radius * 0.55 * np.cos(angle)))
                 x0, x1 = max(0, x - half_w), min(width, x + half_w + 1)
                 y0, y1 = max(0, y - radius), min(height, y + radius + 1)
                 patch = np.empty((y1 - y0, x1 - x0, 3), np.float32)
-                patch[:] = base_hsv
+                patch[:] = base_lab
                 noise = self.rng.normal(0, 2.0, patch.shape[:2])
                 gradient = np.linspace(-3, 3, patch.shape[1])[None, :]
-                patch[:, :, 2] = base_hsv[2] * gain + noise + gradient
-                patch[:, :, 1] += self.rng.normal(0, 1.5, patch.shape[:2])
+                patch[:, :, 0] = base_lab[0] * gain + noise + gradient
+                patch[:, :, 1:] += self.rng.normal(0, 1.0, patch[:, :, 1:].shape)
                 patch = np.clip(patch, 0, 255).astype(np.uint8)
-                frame[y0:y1, x0:x1] = cv2.cvtColor(patch, cv2.COLOR_HSV2BGR)
+                material = cv2.cvtColor(patch, cv2.COLOR_LAB2BGR)
+                silhouette = dumbbell_mask(y1 - y0, x1 - x0)
+                region = frame[y0:y1, x0:x1]
+                region[silhouette > 0] = material[silhouette > 0]
                 detections = self.detector.detect(frame)
                 # 用投影中心附近区域内的掩码占比投票，而非单个噪声像素。
                 roi = (slice(max(y0, y - 3), min(y1, y + 4)),
@@ -181,16 +222,18 @@ class RobustnessTester:
                 scores = {key: float(np.mean(item["mask"][roi] > 0))
                           for key, item in detections.items()}
                 predicted = max(scores, key=scores.get)
-                if scores[predicted] < 0.5:
+                if scores[predicted] < 0.5 or not any(
+                        cv2.pointPolygonTest(c, (float(x), float(y)), False) >= 0
+                        for c in detections[predicted]["contours"]):
                     predicted = "Unknown"
                 consistent = predicted == label
-                measured = np.median(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[roi],
+                measured = np.median(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[roi],
                                      axis=(0, 1))
                 records.append(dict(point=index + 1, xyz=point.tolist(), uv=uv.tolist(),
                                     expected=label, predicted=predicted, status="tested",
-                                    consistent=consistent, hsv=measured.tolist()))
+                                    consistent=consistent, lab=measured.tolist()))
                 print(f"  真值={label}({self.detector.LABELS[label]}), "
-                      f"识别={predicted}, HSV={measured.round(1).tolist()}, "
+                      f"识别={predicted}, LAB={measured.round(1).tolist()}, "
                       f"是否一致={'是' if consistent else '否'}")
                 panel = self.detector.visualize(frame)
                 cv2.drawMarker(panel, (x, y), (255, 255, 255),
@@ -218,31 +261,44 @@ class RobustnessTester:
         return {"records": records, "accuracy": accuracy, "montage": montage}
 
 
+def dumbbell_mask(height, width):
+    """生成两端宽、中间窄的侧视哑铃轮廓。"""
+    mask = np.zeros((height, width), np.uint8)
+    end = max(1, int(height * 0.22))
+    inset = max(1, int(width * 0.20))
+    mask[:end] = 255
+    mask[-end:] = 255
+    mask[:, inset:width - inset] = 255
+    return mask
+
+
 def create_test_image(seed=7):
     rng = np.random.default_rng(seed)
     image = np.full((720, 960, 3), 38, dtype=np.uint8)
-    for label, hsv, x in [("A", (115, 220, 65), 65),
-                           ("B", (115, 230, 145), 365),
-                           ("C", (110, 170, 230), 665)]:
-        patch = np.empty((240, 230, 3), np.float32)
-        patch[:] = hsv
-        patch[:, :, 2] += (np.linspace(-8, 8, 230)[None, :]
-                           + rng.normal(0, 2, (240, 230)))
-        image[240:480, x:x + 230] = cv2.cvtColor(
-            np.clip(patch, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
-        cv2.putText(image, label, (x + 90, 215), cv2.FONT_HERSHEY_SIMPLEX,
+    # 独立指定 BGR 材质，测试图不由检测阈值反推。
+    for label, bgr, x in [("A", (95, 30, 15), 100),
+                           ("B", (220, 95, 25), 400),
+                           ("C", (40, 185, 45), 700)]:
+        patch = np.empty((300, 150, 3), np.float32)
+        patch[:] = bgr
+        patch += rng.normal(0, 1.5, patch.shape)
+        patch = np.clip(patch, 0, 255).astype(np.uint8)
+        region = image[230:530, x:x + 150]
+        mask = dumbbell_mask(300, 150)
+        region[mask > 0] = patch[mask > 0]
+        cv2.putText(image, label, (x + 55, 205), cv2.FONT_HERSHEY_SIMPLEX,
                     1.0, (255, 255, 255), 2)
-    # 孤立彩色噪声用于展示形态学去噪。
     for x, y in rng.integers([0, 0], [960, 720], size=(180, 2)):
         image[y, x] = (255, 0, 0)
     return image
 
 
-def run_camera(detector, camera_index=0, width=1280, height=720,
+def run_camera(detector, camera_index=1, width=1280, height=720,
                output_dir=Path("color_demo_output")):
-    """实时采集；滑条调节当前类别，单击画面读取局部 HSV，S 保存参数。"""
+    """实时采集；滑条调节当前类别，单击画面读取局部 LAB，S 保存参数。"""
     output_dir = Path(output_dir)
-    settings_path = output_dir / "camera_hsv.json"
+    undistorter = FrameUndistorter()
+    settings_path = output_dir / "camera_lab.json"
     if settings_path.exists():
         try:
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -251,28 +307,30 @@ def run_camera(detector, camera_index=0, width=1280, height=720,
                 bounds = np.asarray(settings[label], dtype=float)
                 if (bounds.shape != (2, 3) or not np.isfinite(bounds).all()
                         or np.any(bounds[0] > bounds[1]) or np.any(bounds < 0)
-                        or np.any(bounds > [179, 255, 255])):
-                    raise ValueError(f"类别 {label} 的 HSV 范围无效")
+                        or np.any(bounds > [255, 255, 255])):
+                    raise ValueError(f"类别 {label} 的 LAB 范围无效")
                 ranges[label] = tuple(bounds.astype(np.uint8))
-            detector.hsv_ranges = ranges
-            print(f"已加载现场 HSV 参数：{settings_path}")
+            detector.lab_ranges = ranges
+            print(f"已加载现场 LAB 参数：{settings_path}")
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"无法加载 HSV 参数，使用默认值：{exc}")
+            print(f"无法加载 LAB 参数，使用默认值：{exc}")
 
-    capture = cv2.VideoCapture(camera_index)
-    frame_state = {"hsv": None, "sample": None}
-    video_window, mask_window, controls = "Blue Materials", "Color Masks", "HSV Controls"
+    # Windows DirectShow 编号 1：USB 摄像头 Integrated Webcam。
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    capture = cv2.VideoCapture(camera_index, backend)
+    frame_state = {"lab": None, "sample": None}
+    video_window, mask_window, controls = "Dumbbell Materials", "Color Masks", "LAB Controls"
     labels = list(detector.LABELS)
-    slider_names = ("H min", "S min", "V min", "H max", "S max", "V max")
+    slider_names = ("L min", "a min", "b min", "L max", "a max", "b max")
 
-    def sample_hsv(event, x, y, _flags, _param):
-        hsv = frame_state["hsv"]
-        if event == cv2.EVENT_LBUTTONDOWN and hsv is not None:
-            if 0 <= x < hsv.shape[1] and 0 <= y < hsv.shape[0]:
-                region = hsv[max(0, y - 3):y + 4, max(0, x - 3):x + 4]
+    def sample_lab(event, x, y, _flags, _param):
+        lab = frame_state["lab"]
+        if event == cv2.EVENT_LBUTTONDOWN and lab is not None:
+            if 0 <= x < lab.shape[1] and 0 <= y < lab.shape[0]:
+                region = lab[max(0, y - 3):y + 4, max(0, x - 3):x + 4]
                 value = np.median(region, axis=(0, 1)).astype(int)
                 label = detector.classify_color(value)
-                frame_state["sample"] = f"HSV={value.tolist()} class={label}"
+                frame_state["sample"] = f"LAB={value.tolist()} class={label}"
                 print(f"采样像素 ({x}, {y})：{frame_state['sample']}")
 
     try:
@@ -286,39 +344,41 @@ def run_camera(detector, camera_index=0, width=1280, height=720,
         cv2.resizeWindow(mask_window, 960, 240)
         cv2.namedWindow(controls, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(controls, 480, 420)
-        cv2.setMouseCallback(video_window, sample_hsv)
+        cv2.setMouseCallback(video_window, sample_lab)
         cv2.createTrackbar("Class A=0 B=1 C=2", controls, 0, 2, lambda _: None)
         for name, value, maximum in zip(slider_names,
-                                        np.concatenate(detector.hsv_ranges["A"]),
-                                        (179, 255, 255, 179, 255, 255)):
+                                        np.concatenate(detector.lab_ranges["A"]),
+                                        (255, 255, 255, 255, 255, 255)):
             cv2.createTrackbar(name, controls, int(value), maximum, lambda _: None)
         active_class = 0
-        print("摄像头实时检测：A=深蓝，B=标准蓝，C=浅蓝。")
-        print("HSV Controls 选择类别并调节阈值；单击画面查看局部 HSV。")
-        print("按 S 保存当前画面和 HSV 参数（下次自动加载）；按 Q / Esc 退出。")
+        print("摄像头实时检测：A=深蓝，B=标准蓝，C=标准绿。")
+        print("LAB Controls 选择类别并调节阈值；单击画面查看局部 LAB。")
+        print("按 S 保存当前画面和 LAB 参数（下次自动加载）；按 Q / Esc 退出。")
         print("建议在稳定光源下固定相机曝光与白平衡，再用实物调整三个类别的阈值。")
         while True:
             ok, frame = capture.read()
             if not ok or frame is None or frame.size == 0:
                 raise RuntimeError("摄像头读取失败，请检查设备是否断开或被其他程序占用")
+            # 实拍先去畸变，LAB 取样、检测和保存均使用校正后的坐标。
+            frame = undistorter.apply(frame)
             chosen = cv2.getTrackbarPos("Class A=0 B=1 C=2", controls)
             if chosen != active_class:
                 # 将上一类别最后一次滑条编辑写回，然后显示新类别参数。
                 values = [cv2.getTrackbarPos(name, controls) for name in slider_names]
                 low, high = np.array(values[:3]), np.array(values[3:])
-                detector.hsv_ranges[labels[active_class]] = (
+                detector.lab_ranges[labels[active_class]] = (
                     np.minimum(low, high).astype(np.uint8),
                     np.maximum(low, high).astype(np.uint8))
                 for name, value in zip(slider_names,
-                                       np.concatenate(detector.hsv_ranges[labels[chosen]])):
+                                       np.concatenate(detector.lab_ranges[labels[chosen]])):
                     cv2.setTrackbarPos(name, controls, int(value))
                 active_class = chosen
             values = [cv2.getTrackbarPos(name, controls) for name in slider_names]
             low, high = np.array(values[:3]), np.array(values[3:])
-            detector.hsv_ranges[labels[active_class]] = (
+            detector.lab_ranges[labels[active_class]] = (
                 np.minimum(low, high).astype(np.uint8),
                 np.maximum(low, high).astype(np.uint8))
-            frame_state["hsv"] = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            frame_state["lab"] = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
             results = detector.detect(frame)
             annotated = detector.visualize(frame, results)
             counts = "  ".join(f"{label}: {len(results[label]['contours'])}"
@@ -349,9 +409,9 @@ def run_camera(detector, camera_index=0, width=1280, height=720,
                     encoded.tofile(str(output_dir / name))
                 settings_path.write_text(json.dumps(
                     {label: [low.tolist(), high.tolist()]
-                     for label, (low, high) in detector.hsv_ranges.items()},
+                     for label, (low, high) in detector.lab_ranges.items()},
                     indent=2), encoding="utf-8")
-                print(f"已保存画面及 HSV 参数：{output_dir.resolve()}")
+                print(f"已保存画面及 LAB 参数：{output_dir.resolve()}")
             if any(cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1
                    for name in (video_window, mask_window, controls)):
                 break
@@ -366,7 +426,7 @@ def run_camera(detector, camera_index=0, width=1280, height=720,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulate", action="store_true", help="运行模拟测试；默认打开摄像头")
-    parser.add_argument("--camera", type=int, default=0, help="摄像头编号，默认 0")
+    parser.add_argument("--camera", type=int, default=1, help="摄像头编号，默认 1（USB 摄像头 Integrated Webcam）")
     parser.add_argument("--width", type=int, default=1280, help="请求采集宽度")
     parser.add_argument("--height", type=int, default=720, help="请求采集高度")
     parser.add_argument("--min-area", type=float, default=300, help="最小物料轮廓面积(px²)")
@@ -382,7 +442,7 @@ def main():
         try:
             run_camera(ColorDetector(min_area=args.min_area), args.camera,
                        args.width, args.height, args.output_dir)
-        except (RuntimeError, cv2.error, OSError) as exc:
+        except (RuntimeError, ValueError, cv2.error, OSError) as exc:
             parser.exit(1, f"摄像头检测停止：{exc}\n")
         return
     image = create_test_image()
