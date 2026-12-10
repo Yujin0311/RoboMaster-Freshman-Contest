@@ -1,0 +1,227 @@
+树莓派 ↔ STM32 v2.2 联调（GPIO + RACE 比赛版）
+
+已实现：pi_link.py 串口协议模块、持续 10Hz 心跳、TX/RX 十六进制和时间戳、
+ACK(type+seq) 匹配、STATUS/DONE/EVENT 解析、运动演示、摄像头二维码 START。
+已补齐 B/C 区 EVENT 12 就位门控、识别结果时效检查和发送限频。
+已新增 --headless 无界面二维码模式及 install_autostart.py 开机服务安装脚本。
+没有 STM32 源码和实车连接：电控 OLED 和电机的实际行为需要现场验收。
+附件是协议依据；其中“待对端确认”清单没有被当成用户已确认的事项。
+本次时序依据《树莓派通信协议_v2(1).md》中的 v2.2 更新和《动作顺序与录制说明.md》，
+不使用《交接_Coders中期电控_20261202.md》。新协议首页仍写 v2.1，末尾已列 v2.2。
+
+一、接线与准备
+1. GPIO14/TXD（物理脚 8）→ STM32 PA3；GPIO15/RXD（物理脚 10）← PA2；
+   树莓派 GND（例如物理脚 6）↔ STM32 GND，3.3V TTL。
+2. raspi-config 关闭串口登录 Shell、开启串口硬件。确认 /dev/serial0 存在，
+   必要时将用户加入 dialout 后重新登录。树莓派供电按电控提供的协议执行。
+3. 确认刷的是 RACE 比赛固件。协议没有定义版本查询消息，本程序不伪造查询。
+4. 将 pi_link.py 放在树莓派目录中。安装：
+   python3 -m pip install pyserial
+   新版系统若提示 externally-managed-environment，可建虚拟环境再安装：
+   python3 -m venv --system-site-packages .venv
+   . .venv/bin/activate
+   python -m pip install pyserial
+5. 所有模式默认 /dev/serial0，115200、8N1，无流控；同一时刻只开一个串口程序。
+
+二、按三个评分点验收（先将车架空、车轮离地）
+
+1. 发指令且显示数据：
+   python3 pi_link.py listen --port /dev/serial0 --log uart_listen.log
+   终端应持续有 TX HEARTBEAT 和 RX STATUS，显示 state、request、里程、电压等。
+   单看 TX 只证明本机写出数据；RX STATUS 才证明收到了电控回包。
+   此模式不发 START；注意协议固件在上电 60 秒后可能自动兜底发车。
+   Ctrl+C 退出。
+
+2. 电控收到并显示 + 电控收到并运动：
+   python3 pi_link.py demo --port /dev/serial0 --log uart_demo.log
+   电控必须空闲 IDLE / FINISH / ABORT、树莓派在线、无急停标志。
+   程序发送 CMD_MOVE(vx=30, vy=0, w=0, dur_ms=1000)，等待匹配 ACK OK。
+   检查 OLED 第 6 行的 RX 接收内容，观察车轮向前转约 1 秒。
+   dur_ms 由电控执行到时停止；程序另发 STOP 并等 ACK 作为收尾。
+   程序不会把 ACK OK 宣称为“电机确实运动”：实际动作要拍视频/现场观察。
+   因 10Hz HEARTBEAT 也在接收，OLED 最近一帧可能很快被心跳覆盖。
+   若屏幕只看到心跳，请让电控确认其 OLED 是否保留最近一条业务消息。
+   demo 的 STOP 可能使状态进入 ABORT/急停；下一次演示前按电控流程恢复。
+
+3. 现场截图/视频建议同时包含：
+   终端 TX CMD_MOVE 的 HEX → RX ACK result_name=OK → 电控 OLED → 车轮动作。
+   不接硬件的测试结果不能替代上述现场验证。
+
+三、直接用二维码识别驱动发车
+需要把现有 QRcode.py 和 camera_calibration.py、标定文件一起放在程序目录。
+使用已有的 OpenCV 环境，或安装 opencv-python。
+
+   python3 pi_link.py qr --camera 1 --port /dev/serial0 --log qr_uart.log
+
+复用现有二维码算法和去畸变；识别到完整合法的 123+321 形式时，
+发送 START(1,2,3,3,2,1)，收到 ACK OK 后画面显示 START ACK OK。
+每次运行只发一次有效任务，避免同一二维码持续可见导致重复启动。
+START 会真实发车；做台架演示仍须架空。相机编号按现场修改为 0 或 1。
+按 q/Esc 退出只关闭程序，不给比赛车辆自动发 STOP，车可能继续循迹。
+需要明确停车时退出当前程序并执行：
+   python3 pi_link.py stop --port /dev/serial0
+如果通信断开，串口 STOP 无法保证送达，应使用现场的物理停车措施。
+
+不接摄像头而测试任务发送（也会发车，持续打印回包）：
+   python3 pi_link.py start --task 123+321 --log start_uart.log
+
+四、接到自己的算法循环
+
+import time
+from pi_link import PiLink, pixel_offset
+
+with PiLink('/dev/serial0') as link:
+    link.wait_status()
+    # QR 识别到完整任务时：link.start(qr_text)，成功后记住已发送，不重复启动。
+    # 在算法循环中，根据最新 STATUS 的 request 选择识别模块：
+    # request=1 二维码，2 红黄方块，3 B 料盘，4 C 圆环，5 D 车道，6 终点。
+    # 使用 link.wait_status(timeout=...) 或读取 status_time 检查状态是否新鲜。
+    # link.obstacle(1, True, distance_mm=230, x=0)  # 红块；黄块 color=2
+    # link.zone(2, near=True)                     # B=2，C=3，终点=5
+    # B/C 接入方式见下方；map/target 现在必须传 captured_at。
+    pass
+
+以上注释是接口示例，需要填入自己的识别结果，不是自动比赛程序。
+心跳和收包运行在独立线程，算法识别耗时不会直接停止心跳；主循环应调用
+link.check()，及时发现串口断线。日志会显示所有 TX/RX，可保存到自己的日志器。
+
+发送节奏：ZONE/OBSTACLE 只在看见对应目标时持续 10Hz，失去目标就停止发，
+不能重复发送上一次遗留的检测结果。B/C 发送流程如下：
+1. 识别到停车点时发 ZONE(B=2/C=3, near=1)。车会左转 90° 并靠近料盘。
+2. 转向时 request=0，本机暂停 MAP/TARGET，并清除旧的就位许可。
+3. 收到 EVENT 12（arg=2/3）后，还需对应 STATUS：B 为 state=3/request=3，
+   C 为 state=4/request=4。EVENT 与 STATUS 无论哪个先到，条件齐备后才放行。
+4. 用就位之后新采集的画面重新识别，MAP 目标 10Hz、TARGET 目标 25Hz。
+   两个接口各自限频；未就位、区域不匹配、暂停或限频时返回 None，正常发送
+   返回 seq（可能是 0，所以用“is not None”判断发送成功）。
+5. 车就位后最多等 MAP 3 秒：这是电控等待识别的时限，不是视觉要延迟 3 秒。
+6. STATUS 超过 0.5 秒未更新、离开 B/C 作业状态、树莓派离线/急停，或收到
+   出发、作业完成、终点、中止等事件时，就位许可作废。恢复通信后需要新的
+   EVENT 12；不会把旧结果排队补发。EVENT 13 在日志中显示 ARM_STOWED（已收纳）。
+
+B/C 算法循环示例（以下为接入结构，需要已有的 camera 和 detect_bc 函数）：
+
+while True:
+    link.check()
+    captured_at = time.monotonic()          # 在采集前记录，不是在推理结束时记录
+    ok, frame = camera.read()
+    if not ok:
+        break
+    kind = 1 if link.bc_ready(1) else 2 if link.bc_ready(2) else None
+    if kind is None:
+        continue                           # 还没就位，不运行本段对准发送
+    result = detect_bc(frame, kind)         # 你自己的识别函数：B=1、C=2
+    if result is None:
+        link.target(kind, 0, 0, confidence=0, captured_at=captured_at)
+        continue
+    if result['map'] is not None:           # 完整三个位置的颜色/环数字
+        link.map(kind, result['map'], captured_at=captured_at)
+    dx, dy = pixel_offset(result['cx'], result['cy'], frame.shape[1], frame.shape[0])
+    link.target(kind, dx, dy, confidence=result['confidence'], captured_at=captured_at)
+
+captured_at 使用同一进程的 time.monotonic()，不可用 time.time()、推理完成时间
+或文件生成时间代替。内部会再次检查，推理过程中发生区域切换也不会放行旧帧。
+采集早于就位、时间戳在未来、结果距采集超过 0.2 秒时都会丢弃。0.2 秒是本机
+的结果时效策略，不是协议新增字段。摄像头内部缓存也要及时清理，避免拿旧图。
+接口由新识别结果驱动，不自带持续推理线程、不自动复发缓存；算法循环建议
+至少 30Hz。若识别太慢，实际发送频率会降低，不会为了凑频率重复发旧结果。
+未检测到目标时可发 confidence=0，不伪造有效坐标。
+MAP 左右顺序是车面向料盘看的从左到右；TARGET 使用整个料盘/圆环参考点，
+不能直接把单个数字圆环的圆心当整体参考点，需先确认对准目标与摄像头朝向。
+
+单位：现有测距若是 cm，先乘 10 换 mm；还要标定相机到车头的安装偏移，
+协议要的是方块近侧面到车头距离。不能直接拿相机距离当车头距离。
+OBSTACLE 的 x 使用与 dx 相同的画面归一化单位；1920×1080 画面中心右侧
+480 px 对应 +5000（+50.00%），不是 +480。分母使用半幅画面宽/高，
+与 v1 第 4.3 节公式一致（v2.1 声明坐标约定沿用 v1）。
+若无法可靠测距，协议允许填 0，但需与电控确认 dist=0、near=0 不会误触发；
+协议文字同时写了 dist≤250 可触发，因此不要未经实车确认就远处持续发 dist=0。
+
+五、常见故障
+- 只有 TX，没有 RX：检查 TX/RX 交叉、共地、串口硬件/登录 Shell、比赛固件。
+- ACK BAD_STATE：车正在比赛/执行动作，不接受 CMD_*；先按电控流程恢复空闲。
+- ACK BAD_PARAM：检查速度 ±300、持续时间 1..3000ms 以及参数单位。
+- ACK 超时：程序不会自动重发运动指令，避免迟到 ACK 导致重复动作。
+- 有 ACK 没运动：核对电机供电、驱动使能、控制固件和电机输出；需电控排查。
+- 有 ACK 没 OLED：确认电控 link/proto 收帧后更新 OLED；Python 无法直接改 OLED。
+- 中断后没有 STOP ACK：不能据终端推断车已停，观察实车并按电控流程停车。
+- MAP/TARGET 返回 None：先检查 EVENT 12 与区域、state/request、时间戳和限频。
+  程序中途重启若错过 EVENT 12，不会仅凭 STATUS 推断已就位；需重新进入正常
+  就位流程。在等待新事件期间仍继续心跳，不会自行发运动指令恢复现场姿态。
+
+六、本机协议验证（无串口硬件也能跑）
+   python3 -m unittest -v test_pi_link test_autostart
+覆盖 CRC 标准校验值、分包/粘包/噪声、错误帧重同步、小端和有符号数据、
+ACK 匹配/拒绝/超时、心跳并发、CMD_MOVE 参数、STOP、算法结果帧和序号循环。
+新增 EVENT 12/13、未就位拦截、EVENT/STATUS 两种先后顺序、B/C 区域切换、
+旧结果/过期结果拦截、暂停/掉线后重新握手、发送频率及 30Hz 输入测试。
+模拟端只验证软件数据流，未验证真实固件/OLED/车轮。
+
+七、正式比赛：上电自动扫描二维码并发车
+
+目标流程：拨总开关 → 树莓派启动 → 自动运行二维码识别 → 识别任务 → START。
+只需部署时设置一次，之后每次开机不需要电脑、SSH 登录、桌面或 Wi-Fi。
+目前自动运行的是二维码发车程序；任务发送后继续心跳/接收电控状态。
+方块、料盘、圆环、车道的算法仍需接进统一主程序，尚不能宣称完整比赛全自动。
+不要将每个 .py 同时启动：摄像头与串口应由统一入口管理，标定和测试脚本按需运行。
+
+1. 将代码目录复制到树莓派，例如 ~/vision，保留这些文件和目录：
+   pi_link.py、install_autostart.py、QRcode.py、camera_calibration.py、
+   calibration_20261201_1546/calibration.npz。
+   其中标定文件路径来自当前 camera_calibration.py，不是其他旧标定目录。
+
+2. 在树莓派普通用户终端/SSH 中进入目录并安装依赖（使用 Raspberry Pi OS）：
+   cd ~/vision
+   sudo apt update
+   sudo apt install -y python3-opencv python3-serial python3-numpy
+
+   若你使用虚拟环境，先启用环境再操作。建议用系统 OpenCV：
+   python3 -m venv --system-site-packages .venv
+   . .venv/bin/activate
+   python -m pip install pyserial
+   安装脚本会保留当前 Python/虚拟环境的绝对路径，开机不需要手动 activate。
+
+3. 架空车轮，先手动验证无界面模式（会识别二维码并实际发车）：
+   python3 pi_link.py qr --camera 1 --headless --port /dev/serial0
+   此模式没有预览窗口，终端能看见 HEARTBEAT、STATUS、QR 和 START/ACK。
+   需要退出时 Ctrl+C；退出视觉程序不等于电控停车。完成台架测试后按电控流程停车。
+   摄像头编号若应为 0，请将此处和下一步的 --camera 都改为 0。
+
+4. 设置下次开机自动运行（请以普通用户运行，不要在前面加 sudo）：
+   python3 install_autostart.py --camera 1 --install
+   脚本先检查文件与 Python 依赖，再生成 vision-uart.service，并在需要时调用 sudo
+   安装到 /etc/systemd/system/。自动使用本目录、当前用户名和 Python，不需要猜 pi 用户。
+   服务以普通用户运行，附加 dialout/video 组以访问串口和摄像头。
+   安装只启用下次开机启动，本次不会立即启动或重启程序。
+   不带 --install 则只生成服务文件，不更改系统设置。
+
+5. 保持车轮架空，重启验证：
+   sudo reboot
+   树莓派完成启动后，服务自动扫描二维码，识别到后发送 START。异常退出会在 2 秒后
+   重试，摄像头/串口开机尚未就绪时也适用。二维码单帧解码失败会继续扫描。
+   电控 STATUS 的 flags bit0 若已表示收到任务，程序不会重复发送 START。
+
+6. 之后通过 SSH 查看服务和本次开机日志：
+   systemctl status vision-uart.service --no-pager
+   journalctl -u vision-uart.service -b -f
+   journalctl -u vision-uart.service -b -o short-monotonic
+   short-monotonic 里的时间是自开机以来的时间，可用来核对第一次 START 是否明显早于
+   电控的上电 60 秒兜底。树莓派与 STM32 从同一总开关启动时尤其需要现场实测。
+   不能根据本机模拟测试保证树莓派的启动速度；系统启动、摄像头和二维码摆放都会影响。
+
+7. 手动调试前先停掉服务，避免两个程序争用摄像头和串口：
+   sudo systemctl stop vision-uart.service
+   需要明确停车时，再运行 python3 pi_link.py stop --port /dev/serial0。
+   停服务只停止视觉和心跳，不自动给电控发送 STOP，电控可能继续循迹。
+   调试完恢复：sudo systemctl start vision-uart.service（可能识别二维码后发车）。
+   取消以后开机自启并停止当前程序：
+   sudo systemctl disable --now vision-uart.service
+
+安装脚本也支持 --mode listen，只自启心跳/回包显示，不扫描二维码。
+修改代码或移动文件夹后，需要重新安装服务并重启验证。Linux systemd 服务安装及
+真实断电再上电的效果尚未在当前 Windows 开发环境验证，需要在树莓派执行上述步骤。
+
+配置依据：
+https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html
+https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html
+https://www.raspberrypi.com/documentation/computers/os.html

@@ -1,0 +1,76 @@
+启动策略已改为手动启动：通电后不自动运行，等待终端指令。
+树莓派已安装过服务，先执行一次：sudo systemctl disable --now vision-uart.service
+以后启动：sudo systemctl start vision-uart.service
+停止：sudo systemctl stop vision-uart.service
+也可在项目目录使用：python3 vision_control.py start / stop / status
+首次切换手动模式：python3 vision_control.py setup
+手动启动后仍保留进程异常退出自动恢复；手动stop后不会被自动拉起。
+启动后才会打开串口并发送心跳。Ctrl+C退出日志查看不会停止服务，必须执行stop。
+
+统一入口：python3 race_main.py（或 python3 main.py），默认不创建窗口。
+直接运行入口会立即运行并发送心跳，勿与服务同时运行。
+预览：python3 race_main.py --preview
+日志：python3 race_main.py --log /run/vision-uart.log
+配置：默认读取同目录 race_config.json；可用 --config 指定。
+固定相机：配置 camera 为 /dev/v4l/by-id/...，或命令行 --camera 指定。
+
+树莓派安装依赖：
+sudo apt install -y python3-opencv python3-serial python3-numpy python3-pil
+安装手动启动服务：python3 install_autostart.py --camera 0 --port /dev/ttyAMA0 --install
+默认启动 race_main.py；保留 --mode qr 和 --mode listen 供原有联调使用。
+新版安装脚本会关闭开机自启并停止旧服务，不会自动启动。
+旧版脚本仍可能开启自启，部署时需同步新版install_autostart.py。
+实际树莓派部署需在树莓派执行，本机修改不会自动同步树莓派。
+
+接入关系：
+request=1：QRcode 扫码，START 等待 ACK；flags bit0 已置位不重复 START。
+request=2：lab_diagnostic_main 的LAB分割、方块筛选、完整测距与红黄专用修正；
+只发当前帧最近方块，每秒最多10次，不创建LAB滑条或诊断窗口。
+request=3：ColorDetector 识别三种物料，按画面从左到右输出。
+request=4：CircleDigitRecognizer 多圆模式识别三个数字，仅接受1~3。
+request=3/4：就位前检测料盘中心落入停车窗口时发ZONE；
+EVENT 12之后由pi_link门控发MAP/TARGET；TARGET为三个目标中心的均值，id=255。
+目标不足三个或存在额外候选时不猜整体参考点，TARGET置信度置0。
+request=5：双黑线检测接入预览，固件自行循迹；未定义LANE载荷，不额外发送。
+request=0/6：只保留心跳。比赛入口从不调用STOP或CMD。
+标定、HSV/LAB诊断、模拟测试脚本仍作为独立工具，不在比赛时同时启动。
+原测距演示可通过 python -c "import main; main.main()" 运行。
+
+配置与现场标定（车头偏移、停车窗口仍为null，对应发送暂不启用）：
+1. obstacle.camera_to_front_mm：摄像头到车头的前向偏移毫米数；相机在车头后方填正数。
+   测距沿用原程序近侧面估计，扣除此偏移得到车头距离；near_mm默认250。
+2. materials.protocol_ids：已按比赛图片设为深蓝A=2、浅蓝B=3、绿色C=1。
+   materials.lab 为实际生效的 LAB 阈值，需用现场实物校准；不再使用旧 materials.hsv。
+3. zones.2/3.stop_window：在去畸变画面中实测料盘整体中心停车窗口，
+   格式[左/图宽,上/图高,右/图宽,下/图高]。
+   当前就位前也需看全三个目标才能定位；侧视不可见三个目标时，需要现场增补停车标志检测。
+4. obstacle.color_space默认LAB，直接复用LAB程序的分割和测距函数；HSV保留为可选模式。
+   obstacle.hsv/lab、materials.lab、obstacle.optical、digits、lane用于调整现场识别参数。
+   optical可覆盖原get_parameters的光学参数；digits/lane字段对应原Config/LaneConfig。
+
+边界与验收：
+心跳由PiLink独立线程保持10Hz；STATUS过期0.5秒停止识别发送。
+不重发缓存结果。处理耗时超过200ms的帧被丢弃，避免旧结果控制车辆。
+MAP最高10Hz、TARGET最高25Hz，实际发送速度取决于树莓派识别耗时，需实测。
+独立采集线程持续排空摄像头，识别只取最新帧；同时请求单帧缓冲。
+后端不一定支持单帧缓冲，仍须现场确认EVENT 12后的图像没有设备端延迟。
+数字识别使用比赛专用640像素单尺度、零旋转模板配置，保留原独立程序默认配置。
+合成三圆环本机检查约64ms；这不代表树莓派速度或真实场景准确率。
+START ACK超时/拒绝时本进程记录日志并停止再次START，需检查通信/重启服务后由flags判定。
+进程重启后B/C仍需要新的EVENT 12许可；若固件不重发就位事件，需双方补充恢复握手。
+未在树莓派实测30秒启动、10/25Hz输出、250mm触发、B/C停车与方向。
+代码修改不会自动更改OpenCV交付_20261206目录或已有压缩包，请部署当前目录源码。
+
+无硬件验证：python -m unittest test_pi_link test_autostart test_race_main
+上车联调先使用附件所述PI1通信显示模式，再按场地验收流程测试。
+
+2026-12-06 比赛图片适配：
+物料 A=深蓝(2)、B=浅蓝(3)、C=绿色(1)；修复比赛入口写入HSV但检测器使用LAB的问题。
+B区仅在三个物料颜色各出现一次时输出MAP；C区仅在数字1/2/3各出现一次时输出MAP。
+C区三层同心环按中心合并，MAP继续按画面从左到右输出实际数字，不固定假设左右编号。
+圆环颜色表示尺寸（红53mm、绿75mm、蓝95mm），不代表物料颜色；未用待定物料尺寸做测距。
+二维码两段各须为1/2/3的排列，START仍发送原始六位，不在视觉端重排。
+截图“123+123”的示例将绿色放到3号，与前文顺序说明有歧义，需比赛方和电控确认第二段含义。
+D区双线相距350mm；现有request=5仅预览，无已约定的LANE载荷，未实现车身自主寻路控制。
+截图尺寸为场地尺寸，不能直接当像素比例；需相机外参/地面标定后才能换算毫米。
+本次59项单元测试通过；未做摄像头、树莓派和实车验收。旧交付目录/压缩包未同步。

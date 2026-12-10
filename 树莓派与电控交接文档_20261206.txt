@@ -1,0 +1,247 @@
+树莓派视觉与电控交接文档
+日期：2026-12-06
+适用对象：算法组、电控组、现场部署人员
+状态：主程序已接入并完成部分树莓派部署验证；双向通信、识别参数及整场比赛尚未验收。
+最新启动策略：按用户要求改为通电不运行、终端手动启动。此前的开机自启验证为历史记录。
+树莓派上须执行 sudo systemctl disable --now vision-uart.service 后新策略才实际生效。
+已新增vision_control.py，安装脚本默认也改为禁用自启并停止旧服务。
+
+一、交接结论与当前操作约定
+
+1. 树莓派已安装 vision-uart.service 开机服务，入口为 race_main.py。
+2. 重启后曾观察到同一进程持续发送 TX HEARTBEAT，间隔约0.1秒，无此前的串口写超时。
+   这只证明程序能向串口写入，不代表电控收到，也不代表双向协议联调成功。
+3. 当前日志未观察到 RX STATUS；用户执行过滤检查也没有输出。下一步需双方联合查接线及固件发送。
+4. 电控正在调试其他内容，已要求视觉暂停发消息；此后用户明确要求以后也使用终端手动启动。
+   应停止视觉服务并禁用自启。尚未收到用户执行stop/disable后的状态输出，交接时须现场核实。
+5. 未收到新鲜STATUS时，比赛入口不会开始扫码/识别发送；不能只看心跳判断扫码已工作。
+6. A区车头偏移、物料编号映射、B/C停车窗口仍未填写，不能直接作为整场比赛完成版上场。
+
+二、设备与部署位置
+
+树莓派：Raspberry Pi 4 Model B Rev 1.5。
+系统账户：diode；主机名：diode-desktop。
+树莓派项目：/home/diode/桌面/Coders
+服务文件：/etc/systemd/system/vision-uart.service
+比赛入口：/home/diode/桌面/Coders/race_main.py
+配置文件：/home/diode/桌面/Coders/race_config.json
+摄像头：USB Integrated Webcam；设备枚举含 /dev/video0、/dev/video1。
+已测试：/dev/video0可打开并读取画面；/dev/video1之前报“Not a video capture device”。
+当前部署使用：--camera 0，--port /dev/ttyAMA0，--headless。
+请用 systemctl cat vision-uart.service 核实实际ExecStart，避免重新安装后覆盖参数。
+
+注意：开发目录race_config.json仍保留camera=1、port=/dev/serial0默认值。
+树莓派服务的命令行参数优先于JSON，因此应以实际服务文件为准。
+在树莓派直接运行python3 race_main.py时，须显式带--camera 0 --port /dev/ttyAMA0，
+或先同步修改树莓派JSON中的对应字段。
+旧OpenCV交付_20261206子目录和已有压缩包没有随本次修改自动更新；勿误装旧版扫码入口。
+
+三、GPIO串口配置与接线
+
+此前ttyAMA0被hciuart.service中的hciattach用于板载蓝牙，直接使用会出现Write timeout。
+已指导在 /boot/firmware/config.txt 末尾添加：
+
+[all]
+enable_uart=1
+dtoverlay=disable-bt
+
+已指导执行 sudo systemctl disable --now hciuart.service 并重启；
+重启后的心跳日志表明写超时已消失。交接时仍应检查实际配置和服务状态。
+该方案关闭板载蓝牙，不启用串口登录Shell；无需再重复追加上述配置。
+配置备份命令使用的文件名为 /boot/firmware/config.txt.before-uart。
+
+接线按40针排针“物理脚号”，不是BCM编号：
+树莓派物理第8脚  GPIO14/TX  → 电控通信串口RX。
+树莓派物理第10脚 GPIO15/RX  ← 电控通信串口TX。
+树莓派GND（例如物理第6脚） ↔ 电控GND。
+串口信号为3.3V TTL；双方确认电平兼容，不能把5V信号直接接入树莓派GPIO。
+断电后核对/调整接线；电控板具体接插件、针脚名称由电控组填写确认。
+
+四、程序职责与协议交接
+
+协议依据：所附《给算法组：树莓派部署与比赛主程序要求》指向协议v2.2及RACE-2.2固件。
+本次未取得完整协议原文和实际固件版本证明；以下按现有pi_link.py实现及所附要求整理。
+最终字节定义及固件行为须与双方持有的正式协议逐项核对。
+
+串口参数：115200 baud，8数据位，无校验，1停止位，无软/硬件流控。
+帧格式：AA 55 | LEN | TYPE | SEQ | PAYLOAD | CRC8。
+LEN为载荷字节数；SEQ为8位递增序号；多字节字段为小端。
+当前CRC实现：初值0，多项式0x07，不反射，覆盖LEN/TYPE/SEQ/PAYLOAD，不含AA 55。
+无需手工拼帧，算法通过pi_link.py发送；电控组核对编码一致性。
+
+树莓派发送：
+HEARTBEAT 0x01：载荷00，独立串口线程约10Hz持续发送。
+START     0x02：六个数字字节，来自c1c2c3+r1r2r3，每位1~3，等待匹配ACK OK。
+ZONE      0x10：zone:u8, near:u8；B区zone=2，C区zone=3。
+OBSTACLE  0x11：color:u8, near:u8, dist_mm:u16, x:i16；红=1，黄=2。
+MAP       0x12：kind:u8, 左值:u8, 中值:u8, 右值:u8；kind=1物料，kind=2圆环，每值1~3。
+TARGET    0x13：kind:u8, id:u8, dx:i16, dy:i16, conf:u8；整体参考点id=255，conf=0~100。
+dx/dy相对半幅宽/高归一化后乘10000，右/下为正，单位0.01%。
+当前OBSTACLE.x也由pixel_offset生成，需与电控正式协议核对单位。
+
+电控发送：
+ACK    0x81：被确认消息TYPE、被确认SEQ、结果码；结果0为OK。
+STATUS 0x82：8字节，state:u8, zone:u8, request:u8, flags:u8,
+             last_seq:u8, odom_mm:i16, battery:u8（当前解析为0.1V单位）。
+EVENT  0x84：code:u8, arg:u8；EVENT 12表示已就位，arg=2为B区，arg=3为C区。
+STATUS建议按所附要求10Hz发送；flags bit0用于判断已持有任务，bit3表示pi_online，bit4表示emergency。
+请电控确认这些位及request/state值与现有固件一致，尤其pi_online置位条件。
+
+五、按request切换的比赛流程
+
+request=1：二维码识别。合法格式例如123+321；发送START并等待ACK。
+           flags bit0已置位时不重复START。
+request=2：A区障碍。默认调用lab_diagnostic_main.py的LAB分割、方块筛选、
+           完整测距及红黄专用补偿。只发送当前帧最近的有效方块，最高10Hz；消失即停发。
+request=3：B区物料。就位前料盘中心落入已标定窗口时发送ZONE(2,1)，最高10Hz。
+           收到EVENT 12(arg=2)后，发送MAP(kind=1)与TARGET(kind=1,id=255)。
+request=4：C区圆环。就位前发送ZONE(3,1)；EVENT 12(arg=3)后发送MAP/TARGET(kind=2)。
+request=5：已接入双黑线检测用于预览；电控自行循迹。当前不发送LANE帧。
+request=0/6：不发送视觉结果，维持心跳；暂停阶段不发送MAP/TARGET。
+比赛入口不发送STOP或任何CMD_*；手动停止systemd服务也不会发送STOP给车。
+停止树莓派消息后车辆如何降级，由电控固件决定，停止服务不等于车辆停止运动。
+
+B/C门控与图像规则：
+必须收到对应EVENT 12且STATUS状态匹配，才允许MAP/TARGET。
+B/C要求request=3/state=3或request=4/state=4，pi_online=1且emergency=0。
+STATUS超过0.5秒不新鲜即停止视觉发送。
+MAP/TARGET必须使用就位后采集且采集距发送不超过200ms的新图像；不补发缓存结果。
+MAP最高10Hz、TARGET最高25Hz，实际速率受识别耗时影响，树莓派上尚未验收。
+物料和圆环均按车头正对料盘时从左至右排序；TARGET取三个目标中心均值。
+不足三个或多余候选时不猜整体中心，无有效中心时TARGET发conf=0。
+当前到位前定位同样依赖三个目标可见；若侧视无法看到三个，需增补停车标志检测。
+
+六、待现场确认与标定（双方签认后才能启用对应功能）
+
+1. obstacle.camera_to_front_mm：当前null，A区OBSTACLE发送未启用。
+   摄像头在车头后方填正向偏移；车头距离=视觉距离cm×10−偏移mm。
+   near_mm默认250，须在实车250mm处核对准确性。
+2. materials.protocol_ids：当前null，B区MAP未启用。
+   现有物料模型是深蓝A、标准蓝B、浅蓝C；电控组确认其对应1/2/3。
+   若实际物料不是这三种蓝色，需调整检测HSV，不能只改编号。
+3. zones.2.stop_window / zones.3.stop_window：当前null，B/C停车ZONE发送未启用。
+   填去畸变图像中料盘中心停车窗口：[左/宽,上/高,右/宽,下/高]。
+   应以旋转中心对齐料盘的实车位置标定，并计入停车滑移。
+4. TARGET正负方向：右/下为正；由电控实测ALIGN_SIGN_X/Y，禁止未经验证直接上场。
+5. 摄像头机械位置和角度固定；变动后重新标定。
+6. 建议将相机改成实测可用的/dev/v4l/by-id/...固定路径，尚未完成掉电重启稳定性验证。
+
+七、操作命令（在树莓派执行，一次一条）
+
+电控调其他内容，暂时不接收树莓派消息：
+sudo systemctl stop vision-uart.service
+
+重启后也保持不发送：
+sudo systemctl disable vision-uart.service
+
+只查询状态，不启动发送：
+systemctl is-enabled vision-uart.service
+systemctl is-active vision-uart.service
+systemctl cat vision-uart.service
+
+电控确认准备好、车轮架空后，手动启动（不启用开机自启）：
+sudo systemctl start vision-uart.service
+
+也可在项目目录使用统一控制脚本：
+python3 vision_control.py setup   （首次关闭自启并停止程序）
+python3 vision_control.py start   （手动启动，保持自启关闭）
+python3 vision_control.py stop    （停止程序并关闭自启）
+python3 vision_control.py status  （仅查询）
+请勿执行systemctl enable或enable --now，否则会再次启用通电自动启动。
+
+修改JSON后重启比赛程序：
+sudo systemctl restart vision-uart.service
+
+查看最近日志：
+journalctl -u vision-uart.service -b -n 60 --no-pager
+
+实时日志（Ctrl+C只退出日志查看，不会停止服务）：
+journalctl -u vision-uart.service -f
+
+检查电控STATUS回包：
+journalctl -u vision-uart.service -b --no-pager | grep 'RX STATUS' | tail -n 10
+
+桌面独立预览（会连接串口并发送心跳，须电控同意；勿与服务同时运行）：
+cd /home/diode/桌面/Coders
+python3 race_main.py --camera 0 --port /dev/ttyAMA0 --preview
+
+服务重新生成/安装（请使用已修正WorkingDirectory引号、默认手动启动的新版install_autostart.py）：
+cd /home/diode/桌面/Coders
+python3 install_autostart.py --camera 0 --port /dev/ttyAMA0 --install
+新版安装会停止旧服务并禁用开机自启，安装本身不启动视觉程序。
+源码更新需传入树莓派，本机修改不会自动改变已安装服务。
+依赖：python3-opencv、python3-serial、python3-numpy、python3-pil。
+重新生成服务不要漏掉--camera 0和--port /dev/ttyAMA0，否则会恢复旧默认值。
+WorkingDirectory正确写法：WorkingDirectory=/home/diode/桌面/Coders（不加双引号）。
+
+八、电控组交接事项
+
+1. 填写实际使用的MCU串口、接插件和TX/RX/GND脚号，确认与GPIO14/15对应交叉连接。
+2. 核对115200/8N1、3.3V电平及共地；固件从该物理串口以10Hz发送STATUS。
+3. 查是否收到树莓派HEARTBEAT；分别验证“树莓派→电控”和“电控→树莓派”。
+4. 核对正式协议v2.2、实际固件版本，确认request/state/flags/ACK/EVENT 12一致。
+5. START成功后更新任务flags，避免树莓派重启重复START；ACK必须返回匹配TYPE和SEQ。
+6. B/C真正就位后发EVENT 12，暂停/离开时及时更新request/state和相应事件。
+7. 确认抓放动作已录入、B/C_DOCK_FWD_MM与ALIGN_SIGN_X/Y已实测。
+8. 确认通信测试模式PI1仅显示且START不驱动车辆；PI2显示同时允许正常运行。
+   以上测试模式行为来自所附要求，须按当前固件实际验证。
+
+九、算法组交接事项
+
+1. 保持LAB障碍识别为默认，不误切回HSV演示入口。
+2. 填完第六节参数；将有效配置与当前代码一起备份，记录摄像头安装位置。
+3. 确认设备上的文件确为新版，尤其race_main.py、race_config.json、install_autostart.py、
+   lab_diagnostic_main.py、diagnostic_main.py、circle_digit.py和pi_link.py。
+4. 识别集成阶段本地52项无硬件测试通过；手动启动修改另增加启停回归检查。
+   这些检查不代表树莓派端完整通信、现场准确率或整场验收通过。
+5. 三圆环已新增多目标接口；比赛使用640像素单尺度配置，现场实测精度和耗时。
+6. 不让标定/诊断脚本与比赛服务同时占用摄像头或串口。
+
+十、联合验收顺序与通过标准
+
+阶段1：通信恢复（当前阻塞点）
+电控准备好后手动启动服务；同时看到持续TX HEARTBEAT和RX STATUS，无写超时或反复重启。
+电控端确认心跳数量及CRC正常；双方记录实际端口、固件版本和状态位。
+
+阶段2：二维码/START
+电控PI1模式，request=1且状态允许；展示合法二维码，看到TX START及匹配ACK OK。
+确认任务flags置位，重启视觉进程不会重复START。
+所附要求原为上电至START不超过30秒；用户现要求终端手动启动，该原始零操作要求不再适用。
+比赛安排须双方重新确认；可另记录“输入启动命令至START”的实际耗时，尚未完成。
+
+阶段3：A区
+先完成车头偏移和near标定；红/黄颜色正确，250mm附近near改变；拿走方块立即停发。
+电控实收OBSTACLE正确，不能以预览框代替协议验收。
+
+阶段4：B/C区
+先确认MAP编号与停车窗口；就位前只有ZONE，无MAP/TARGET。
+EVENT 12后新画面输出MAP/TARGET；MAP从左到右正确，整体偏差方向正确。
+遮挡目标时conf=0，request=0或离开后立即停止MAP/TARGET。
+验收就位后三秒内取得MAP、对准动作及实际MAP/TARGET频率。
+
+阶段5：整场与掉电
+配置冻结后验证多次通电不运行、手动输入命令才启动，再进行整场连续运行及相机枚举验证。
+验证重启恢复、无网启动、供电、日志空间；最终备份代码配置与SD卡镜像。
+所附要求提出只读文件系统/断电耐受、欠压检查等，尚未执行或验收，不作已完成承诺。
+
+十一、已知恢复边界
+
+START等待ACK超时或收到拒绝后，本进程记录日志并停止再次START；修复后重启视觉服务，
+由新STATUS的flags判断是否已经持有任务。ACK/flags不一致须双方查明，不能盲目重发。
+识别进程在B/C作业中重启后，需要新的EVENT 12才能重新放行MAP/TARGET。
+如果固件只在最初就位时发送一次EVENT 12，当前版本不能保证中途重启自动续作，
+需双方增加恢复握手或明确就位事件重发机制，再做掉线/恢复验收。
+systemd异常退出后设置为2秒再启动，不代表两秒内已恢复摄像头、串口及识别。
+TARGET的25Hz是发送上限，不是实测保证；不能用重复旧结果凑频率。
+
+十二、交接记录（现场填写）
+
+算法负责人：________________  电控负责人：________________
+实际固件/协议版本：______________________________________
+实际MCU串口及接插件：____________________________________
+树莓派服务当前状态（enabled/disabled、active/inactive）：________________
+双向通信通过时间：______________________________________
+车头偏移mm及物料编号映射：_______________________________
+B/C停车窗口及对准方向验证结果：__________________________
+代码与配置备份位置：____________________________________
+整场验收结果及未解决问题：_______________________________
