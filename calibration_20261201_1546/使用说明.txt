@@ -1,0 +1,31 @@
+2026-12-01 15:46～15:50 批次，已启用。
+用户要求：只有总体 RMS 严格小于 0.3 px 才更新共用标定参数。
+本次 18 张照片全部检测成功并用于标定，未按误差剔除。
+总体 RMS = 0.137417356662 px，满足更新条件。
+逐图 RMS 范围 0.104838～0.185521 px。
+
+分辨率 1280×720；棋盘 12×9 格，11×8 内角点，每格边长 0.02 m。
+fx = 880.769569626582 px
+fy = 880.961353721863 px
+cx = 625.047263653094 px
+cy = 357.113148130686 px
+畸变 [k1,k2,p1,p2,k3]：
+[-0.439504080543, 0.224099361329, -0.000061976562,
+ -0.000263857424, -0.061604335674]
+
+完整精度参数：calibration.npz；来源与逐图误差：report.json。
+corners、undistorted、comparison 各含 18 张图。
+输出保持原 K 和尺寸，前后对比图左原图、右校正图。
+
+camera_calibration.py 已切换到本目录，optical_config.py 同步读取该文件。
+circle_digit.py、color_recognition_demo.py、QRcode.py、lab_diagnostic_main.py
+共用新参数，需重启正在运行的程序才能加载。
+上一组 calibration_20261201_1526 参数保留备查。
+
+离线检查通过：18 张图与 OpenCV undistort 参考输出一致性、
+RMS 一致性、畸变几何还原、内参缩放、配置一致性、入口导入及语法编译。
+未做实时摄像头测距测试，原经验测距补偿仍需实物验证。
+
+下次标定命令：python calibrate_camera.py
+默认输出改为独立 calibration_candidate 目录，不直接覆盖当前启用结果。
+低于阈值后的切换仍需明确更新 camera_calibration.py 的 CALIBRATION_PATH。
