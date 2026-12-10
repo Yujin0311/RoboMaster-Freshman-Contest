@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+.vscode/
+*.zip
+*.zip.sha256
+/OpenCV交付_20261206/
+/calibration_20261201*/corners/
+/calibration_20261201*/undistorted/
+/calibration_20261201*/comparison/
+/calibration_result/corners/
