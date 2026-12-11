@@ -20,7 +20,8 @@ from circle_digit import CircleDigitRecognizer, Config
 from dual_lane_detection import DualLaneDetector, LaneConfig
 from apriltag_zone import TagDetector, zone_reached
 
-FLAG_TASK, FLAG_ALIGN_ONE = 0x01, 0x20   # STATUS.flags：bit0 已收到任务；bit5 正在对准单个目标（固件 v2.3）
+# STATUS.flags：bit0 已收到任务；bit5 正在对准单个目标；bit6 机械臂在前视姿态，用前置摄像头
+FLAG_TASK, FLAG_ALIGN_ONE, FLAG_FRONT = 0x01, 0x20, 0x40
 
 
 def load_config(path):
@@ -35,6 +36,8 @@ def load_config(path):
                                or sorted(mapping.values()) != [1, 2, 3]):
         raise ValueError('protocol_ids 必须为 A/B/C 到 1/2/3 的一一映射，或 null')
     config['obstacle'].setdefault('x_max', None)
+    config.setdefault('front_camera', None)          # null = 只有朝下摄像头，忽略 bit6
+    config.setdefault('front_frame_size', [640, 480])
     tag_cfg = config.setdefault('apriltag', None)
     if tag_cfg is not None:
         tag_cfg.setdefault('family', 'tag36h11')
@@ -184,6 +187,8 @@ class RaceController:
         self.link, self.vision, self.config = link, vision, config
         self.started = False
         self.start_sent_at = float('-inf')
+        self.frame_front = False      # 正在处理的这一帧来自前置摄像头
+        self.qr_toggle = False
         self.next_due = {}
         self.warning_at = 0
         self.qr = cv2.QRCodeDetector()
@@ -200,7 +205,26 @@ class RaceController:
     def current(self, request, captured_at, max_age=0.2):
         status = self.status()
         return (status and status['request'] == request
+                and (request == 1 or self.camera_matches(status))
                 and (max_age is None or 0 <= time.monotonic() - captured_at < max_age))
+
+    def camera_matches(self, status):
+        """识别期间机械臂升降、换了摄像头：这一帧的坐标系已不对，结果作废。"""
+        if self.config.get('front_camera') is None:
+            return True
+        return bool(status['flags'] & FLAG_FRONT) == self.frame_front
+
+    def use_front(self):
+        """下一帧取哪个摄像头：按 STATUS.flags bit6；扫码时两个轮流看。"""
+        if self.config.get('front_camera') is None:
+            return False
+        status = self.status()
+        if status is None:
+            return False
+        if status['request'] == 1:
+            self.qr_toggle = not self.qr_toggle
+            return self.qr_toggle
+        return bool(status['flags'] & FLAG_FRONT)
 
     def due(self, key, period):
         now = time.monotonic()
@@ -209,9 +233,12 @@ class RaceController:
         self.next_due[key] = now + period
         return True
 
-    def process(self, frame, captured_at):
+    def process(self, frame, captured_at, front=False):
+        self.frame_front = front
         status = self.status()
         if status is None:
+            return
+        if status['request'] != 1 and not self.camera_matches(status):
             return
         self.started |= bool(status['flags'] & FLAG_TASK)
         request = status['request']
@@ -359,7 +386,8 @@ class LatestCamera:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=str(Path(__file__).with_name('race_config.json')))
-    parser.add_argument('--camera', help='摄像头编号或 /dev/v4l/by-id/...')
+    parser.add_argument('--camera', help='朝下摄像头编号或 /dev/v4l/by-path/...')
+    parser.add_argument('--front-camera', help='前置摄像头编号或 /dev/v4l/by-path/...（覆盖配置 front_camera）')
     parser.add_argument('--port')
     parser.add_argument('--preview', action='store_true')
     parser.add_argument('--headless', action='store_true')
@@ -376,6 +404,8 @@ def main():
             stream.write(message + '\n')
     camera = None
     capture = None
+    front_camera = None
+    front_capture = None
     try:
         with PiLink(port=args.port or config['port'], logger=logger) as link:
             vision = Vision(config)
@@ -397,12 +427,29 @@ def main():
             camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             capture = LatestCamera(camera)
+            front_id = args.front_camera if args.front_camera is not None else config['front_camera']
+            if args.front_camera is not None:
+                config['front_camera'] = front_id
+            if front_id is not None:
+                if isinstance(front_id, str) and front_id.isdecimal():
+                    front_id = int(front_id)
+                front_camera = open_camera(front_id)
+                fw, fh = config['front_frame_size']
+                front_camera.set(cv2.CAP_PROP_FRAME_WIDTH, fw)
+                front_camera.set(cv2.CAP_PROP_FRAME_HEIGHT, fh)
+                front_camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                front_capture = LatestCamera(front_camera)
+                link.log(f'CAMERA 前置摄像头 {front_id}，STATUS.flags bit6 时使用')
             controller = RaceController(link, vision, config)
             while True:
                 link.check()
-                captured_at, frame = capture.read()
-                frame = vision.undistorter.apply(frame)
-                controller.process(frame, captured_at)
+                front = front_capture is not None and controller.use_front()
+                if front:
+                    captured_at, frame = front_capture.read()   # 前置摄像头没有标定文件，不去畸变
+                else:
+                    captured_at, frame = capture.read()
+                    frame = vision.undistorter.apply(frame)
+                controller.process(frame, captured_at, front)
                 if args.preview and not args.headless:
                     for tag_id, (x, y, side) in vision.zone_tags(frame).items():
                         cv2.circle(frame, (round(x), round(y)), max(4, round(side / 2)), (0, 255, 255), 2)
@@ -410,16 +457,20 @@ def main():
                                     (round(x) + 8, round(y)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
                     h, w = frame.shape[:2]
                     cv2.drawMarker(frame, (w // 2, h // 2), (0, 0, 255), cv2.MARKER_CROSS, 40, 2)
+                    cv2.putText(frame, 'FRONT' if front else 'DOWN', (10, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
                     cv2.imshow('Race vision', frame)
                     if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
                         break
     except KeyboardInterrupt:
         pass
     finally:
-        if capture is not None:
-            capture.close()
-        if camera is not None:
-            camera.release()
+        for cap in (capture, front_capture):
+            if cap is not None:
+                cap.close()
+        for cam in (camera, front_camera):
+            if cam is not None:
+                cam.release()
         if args.preview and not args.headless:
             cv2.destroyAllWindows()
         if stream:

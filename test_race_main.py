@@ -259,6 +259,41 @@ class RaceTests(unittest.TestCase):
         self.assertIn(1, tags)
         self.assertLess(np.hypot(tags[1][0] - 380, tags[1][1] - 480), 2)
 
+    # ---- 前置摄像头（STATUS.flags bit6） ----
+    def test_front_camera_follows_flag_bit6(self):
+        self.assertFalse(self.controller.use_front())          # 没配前置：永远用朝下的
+        self.config['front_camera'] = 1
+        self.assertFalse(self.controller.use_front())
+        self.link.status['flags'] = 0x41
+        self.assertTrue(self.controller.use_front())
+
+    def test_frame_from_wrong_camera_is_dropped(self):
+        self.config['front_camera'] = 1
+        self.link.bc_ready.return_value = True
+        self.link.status['flags'] = 0x41                         # 前视姿态
+        self.controller.process(self.frame, time.monotonic(), front=False)
+        self.vision.tray.assert_not_called()
+        self.controller.process(self.frame, time.monotonic(), front=True)
+        self.assertEqual(self.link.target.call_args.args, (1, -3750, -4444, 91))
+
+    def test_camera_switch_during_recognition_discards_result(self):
+        self.config['front_camera'] = 1
+        self.link.bc_ready.return_value = True
+        self.link.status['flags'] = 0x41
+        def recognize(*_):
+            self.link.status['flags'] = 0x01                     # 识别途中机械臂升起
+            return [1, 2, 3], (400, 200), 100
+        self.vision.tray.side_effect = recognize
+        self.controller.process(self.frame, time.monotonic(), front=True)
+        self.link.map.assert_not_called()
+        self.link.target.assert_not_called()
+
+    def test_qr_alternates_cameras(self):
+        self.config['front_camera'] = 1
+        self.link.status['request'] = 1
+        picks = [self.controller.use_front() for _ in range(4)]
+        self.assertEqual(picks, [True, False, True, False])
+
     # ---- 台架连续扫码 ----
     def test_bench_task_cleared_allows_rescan(self):
         self.link.status['request'] = 1

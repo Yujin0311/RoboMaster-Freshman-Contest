@@ -90,3 +90,12 @@ D区双线相距350mm；现有request=5仅预览，无已约定的LANE载荷，�
 6. --preview 画面上标出 tag 编号和归一化 y、画面中心十字。
 单元测试：python -m unittest test_pi_link test_race_main test_autostart test_vision_control（70 项通过，
 含真实 AprilTag 识别和夹着物料时的圆环识别；未在树莓派和实车上验证）。
+
+2026-12-11 电控追加（二）：前置摄像头
+1. 新增前置摄像头（夹爪上方、朝前，随机械臂升降）。固件 STATUS flags bit6=1 表示机械臂在前视姿态，
+   本程序改用前置摄像头（race_config.json 的 front_camera）；bit6=0 用朝下摄像头（camera）。
+   front_camera 为 null 时只有一个摄像头，行为不变。扫码时两个摄像头轮流看。
+2. 识别前后都检查 bit6 是否和帧来源一致，不一致（升降途中）结果丢掉。前置帧不去畸变，默认 640x480。
+3. calib_zone.py 配了 front_camera 时默认用前置摄像头标定；--down 强制用朝下的。
+4. 启动参数新增 --front-camera。A 区测距参数需按前置摄像头重新实测。
+单元测试 74 项通过；未在树莓派和实车上验证。

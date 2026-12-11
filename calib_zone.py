@@ -23,7 +23,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--zone', required=True, choices=['2', '3'])
     parser.add_argument('--config', default=str(Path(__file__).with_name('race_config.json')))
-    parser.add_argument('--camera')
+    parser.add_argument('--camera', help='直接指定摄像头（默认：配了 front_camera 用前置，否则用 camera）')
+    parser.add_argument('--down', action='store_true', help='配了前置摄像头时仍用朝下摄像头标定')
     parser.add_argument('--seconds', type=float, default=3.0)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
@@ -33,14 +34,18 @@ def main():
     detector = TagDetector(config['apriltag'].get('family', 'tag36h11'))
     if not detector.available:
         raise SystemExit('AprilTag 不可用：%s' % detector.error)
-    camera_id = args.camera if args.camera is not None else config['camera']
+    # 车开过来时机械臂在前视姿态，停车判定用前置摄像头；没配前置摄像头时用朝下的
+    front = config.get('front_camera') is not None and not args.down
+    camera_id = args.camera if args.camera is not None else (
+        config['front_camera'] if front else config['camera'])
     if isinstance(camera_id, str) and camera_id.isdecimal():
         camera_id = int(camera_id)
     camera = open_camera(camera_id)
-    width, height = config['frame_size']
+    width, height = config.get('front_frame_size', [640, 480]) if front else config['frame_size']
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    undistorter = FrameUndistorter()
+    undistorter = None if front else FrameUndistorter()
+    print('用%s摄像头 %s 标定' % ('前置' if front else '朝下', camera_id))
     xs, ys, sides, frames = [], [], [], 0
     end = time.monotonic() + args.seconds
     try:
@@ -48,7 +53,8 @@ def main():
             ok, frame = camera.read()
             if not ok:
                 continue
-            frame = undistorter.apply(frame)
+            if undistorter is not None:
+                frame = undistorter.apply(frame)
             frames += 1
             tag = detector.detect(frame).get(zone['id'])
             if tag:
