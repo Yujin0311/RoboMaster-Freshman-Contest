@@ -38,6 +38,7 @@ def load_config(path):
     config['obstacle'].setdefault('x_max', None)
     config.setdefault('front_camera', None)          # null = 只有朝下摄像头，忽略 bit6
     config.setdefault('front_frame_size', [640, 480])
+    config.setdefault('front_focal_px', None)        # 前置摄像头焦距（像素），A 区测距用；null = 粗略估算
     tag_cfg = config.setdefault('apriltag', None)
     if tag_cfg is not None:
         tag_cfg.setdefault('family', 'tag36h11')
@@ -70,7 +71,8 @@ class Vision:
         tag_cfg = config.get('apriltag')
         self.tags = TagDetector(tag_cfg['family']) if tag_cfg else None
 
-    def obstacle(self, frame):
+    def obstacle(self, frame, focal_px=None):
+        """focal_px：这一帧摄像头的焦距（像素）。None = 用朝下摄像头标定按尺寸换算。"""
         cfg = self.config['obstacle']
         use_lab = cfg.get('color_space', 'LAB') == 'LAB'
         if use_lab:
@@ -89,9 +91,13 @@ class Vision:
                     mask |= cv2.inRange(image, tuple(low), tuple(high))
                 mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.kernel)
                 masks[name] = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.kernel)
-        matrix = self.undistorter.matrix_for_size((frame.shape[1], frame.shape[0]))
-        params = get_parameters({'focal_length_px': float(matrix[1, 1]),
-                                 **cfg['optical']})
+        if focal_px is None:
+            try:
+                focal_px = float(self.undistorter.matrix_for_size((frame.shape[1], frame.shape[0]))[1, 1])
+            except ValueError:
+                # 宽高比和标定不同（如前置 640x480）：按宽度粗略缩放，测距只作参考，请在配置里填 front_focal_px
+                focal_px = float(self.undistorter.matrix[0, 0]) * frame.shape[1] / self.undistorter.image_size[0]
+        params = get_parameters({'focal_length_px': focal_px, **cfg['optical']})
         found = []
         for name, mask in masks.items():
             if use_lab:
@@ -268,7 +274,8 @@ class RaceController:
                         self.started = True
                 break
         elif request == 2:
-            result = self.vision.obstacle(frame)
+            result = self.vision.obstacle(
+                frame, self.config.get('front_focal_px') if self.frame_front else None)
             if result and self.current(request, captured_at) and self.due('obstacle', 0.1):
                 self.link.obstacle(*result)
         elif request in (3, 4):

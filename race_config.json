@@ -2,6 +2,7 @@
   "camera": 0,
   "front_camera": null,
   "front_frame_size": [640, 480],
+  "front_focal_px": null,
   "port": "/dev/serial0",
   "frame_size": [1280, 720],
   "obstacle": {

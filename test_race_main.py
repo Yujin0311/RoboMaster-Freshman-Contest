@@ -133,6 +133,44 @@ class RaceTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(np.subtract(center, (480, 180))), 3)
         self.assertGreater(confidence, 60)
 
+    def test_lab_partial_rectangles_reach_obstacle_sender(self):
+        import cv2
+        self.config['obstacle']['x_max'] = None   # 本项测边缘裁切，左右边缘的块会被 x_max 过滤，单独关掉
+        vision = Vision(self.config)
+        # 左、右、上、下边缘的裁切矩形，以及画面内部的非正方形。
+        rectangles = [(0, 300, 45, 400), (1235, 300, 1280, 400),
+                      (600, 0, 700, 45), (600, 675, 700, 720),
+                      (600, 300, 645, 400)]
+        for pixel, color_id in [((160, 190, 170), 1), ((180, 125, 200), 2)]:
+            for x1, y1, x2, y2 in rectangles:
+                with self.subTest(color=color_id, rect=(x1, y1, x2, y2)):
+                    image = np.zeros_like(self.frame)
+                    image[y1:y2, x1:x2] = cv2.cvtColor(
+                        np.full((y2-y1, x2-x1, 3), pixel, np.uint8), cv2.COLOR_LAB2BGR)
+                    result = vision.obstacle(image.copy())
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result[0], color_id)
+                    self.assertGreater(result[2], 0)
+                    self.link.obstacle.reset_mock()
+                    self.link.status['request'] = 2
+                    controller = RaceController(self.link, vision, self.config)
+                    now = time.monotonic()
+                    self.link.status_time = now
+                    with patch('race_main.time.monotonic', return_value=now):
+                        controller.process(image, now)
+                    self.link.obstacle.assert_called_once_with(*result)
+
+    def test_front_camera_obstacle_other_aspect_does_not_crash(self):
+        import cv2
+        vision = Vision(self.config)
+        image = np.zeros((480, 640, 3), np.uint8)           # 前置 640x480，和朝下标定 16:9 不同
+        image[200:300, 270:370] = cv2.cvtColor(
+            np.full((100, 100, 3), (160, 190, 170), np.uint8), cv2.COLOR_LAB2BGR)
+        result = vision.obstacle(image, focal_px=500.0)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], 1)
+        self.assertIsNotNone(vision.obstacle(image))         # 没配焦距：按宽度缩放估算，不抛异常
+
     def test_lab_obstacle_reuses_segmentation_and_distance_functions(self):
         import cv2
         import lab_diagnostic_main as lab

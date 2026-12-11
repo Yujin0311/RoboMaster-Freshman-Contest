@@ -58,15 +58,16 @@ def detect_with_sides(mask):
         clipped = touches_frame_border(box, mask.shape)
         if not cv2.isContourConvex(polygon) or not (4 <= len(polygon) <= (6 if clipped else 4)):
             continue
-        # 完整正方形沿用两边平均；俯视呈矩形时用长边，避免短边缩短放大距离。
+        # 完整正方形沿用两边平均；矩形或边缘裁切目标用可见长边估算距离。
         width_px = ((short_side + long_side) / 2.0
-                    if short_side / long_side >= vision.MIN_ASPECT_RATIO else long_side)
+                    if not clipped and short_side / long_side >= vision.MIN_ASPECT_RATIO
+                    else long_side)
         return vision.Detection(area, width_px, box), short_side, long_side
     return None
 
 
 def touches_frame_border(box, shape):
-    """外接框碰到画面边界时，保守地认为完整尺寸未知。"""
+    """判断外接框是否碰到画面边界。"""
     height, width = shape[:2]
     margin = vision.FRAME_BORDER_MARGIN
     return bool(np.any(box[:, 0] <= margin) or np.any(box[:, 1] <= margin)
@@ -165,18 +166,7 @@ def correct_lab_yellow_distance(distance_cm):
 
 
 def measure(frame, color, result, parameters, final_history, raw_history, widths):
-    """分别完成红黄 LAB 修正，再做平滑；Raw 始终保持原始测距结果。"""
-    detection, short_side, long_side = result
-    if touches_frame_border(detection.box, frame.shape):
-        for history in (final_history, raw_history, widths):
-            history.clear()
-        cv2.polylines(frame, [detection.box], True, vision.BOX_COLORS[color], 2, cv2.LINE_AA)
-        return {
-            "color": color, "short_px": short_side, "long_px": long_side,
-            "mean_px": detection.width_px, "width_std_px": 0.0,
-            "stability_samples": 0, "raw_now_cm": None, "raw_avg_cm": None,
-            "final_now_cm": None, "final_avg_cm": None,
-        }
+    """矩形和裁切目标均测距；分别完成红黄 LAB 修正，再做平滑。"""
     if color not in ("Red", "Yellow"):
         return measure_base(
             frame, color, result, parameters, final_history, raw_history, widths
@@ -226,9 +216,6 @@ def draw_measurement(frame, color, reading, y):
     ink = vision.BOX_COLORS[color]
     if reading is None:
         draw_text(frame, f"{color}: Target Not Found", 16, y, ink)
-        return
-    if reading["raw_now_cm"] is None:
-        draw_text(frame, f"{color}: Partial target detected | Distance unavailable", 16, y, ink)
         return
     final_now = reading["final_now_cm"]
     final_avg = reading["final_avg_cm"]
@@ -283,8 +270,8 @@ def main():
         print("黄色 LAB 修正最远实测点为 98 cm，超过该距离的精度未经验证。")
         print("按 m 查看掩膜，按 s 保存读数，按 q 退出。")
         print("红黄阈值分别参考已提供样图，请按 m 检查现场掩膜是否贴合真实边缘。")
-        print("支持红黄矩形和边缘裁切目标；裁切目标只显示检测框，不输出距离。")
-        print("完整矩形按俯视正方体假设使用长边测距；倾斜明显时需重新验证精度。")
+        print("支持红黄矩形和边缘裁切目标；裁切目标也按可见长边估算距离。")
+        print("裁切导致长边不完整时距离可能偏大；倾斜明显时也需重新验证精度。")
         while True:
             ok, frame = camera.read()
             if not ok or frame is None:
