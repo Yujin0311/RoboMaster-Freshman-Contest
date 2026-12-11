@@ -22,7 +22,9 @@
 
 import argparse
 import math
+import os
 import platform
+import re
 import sys
 import time
 
@@ -42,8 +44,21 @@ def configure_console():
             pass
 
 
+def resolve_camera(index):
+    """'0' -> 0；/dev/v4l/by-path/... 这类软链接解析成 /dev/videoN 的编号 N。
+    OpenCV 用文件名打开时会先试 FFMPEG/GStreamer，按编号打开才走 V4L2。"""
+    if isinstance(index, str):
+        if index.isdecimal():
+            return int(index)
+        match = re.fullmatch(r'/dev/video(\d+)', os.path.realpath(index))
+        if match:
+            return int(match.group(1))
+    return index
+
+
 def open_camera(index):
     """打开指定摄像头，Windows 下提供备用后端。"""
+    index = resolve_camera(index)
     backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
     camera = cv2.VideoCapture(index, backend)
     if camera.isOpened():

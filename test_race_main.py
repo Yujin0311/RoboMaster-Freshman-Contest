@@ -294,6 +294,15 @@ class RaceTests(unittest.TestCase):
         picks = [self.controller.use_front() for _ in range(4)]
         self.assertEqual(picks, [True, False, True, False])
 
+    def test_resolve_camera_by_path(self):
+        from QRcode import resolve_camera
+        self.assertEqual(resolve_camera('2'), 2)
+        self.assertEqual(resolve_camera(1), 1)
+        with patch('QRcode.os.path.realpath', return_value='/dev/video2'):
+            self.assertEqual(resolve_camera('/dev/v4l/by-path/x-usb-0:1.3:1.0-video-index0'), 2)
+        with patch('QRcode.os.path.realpath', return_value='/tmp/clip.mp4'):
+            self.assertEqual(resolve_camera('/tmp/clip.mp4'), '/tmp/clip.mp4')
+
     # ---- 台架连续扫码 ----
     def test_bench_task_cleared_allows_rescan(self):
         self.link.status['request'] = 1
