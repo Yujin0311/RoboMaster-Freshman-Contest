@@ -313,6 +313,16 @@ class CircleDigitRecognizer:
         best, second = int(order[-1]), int(order[-2])
         return best, float(scores[best]), float(scores[best] - scores[second])
 
+    def ring_geometries(self, frame):
+        """只找圆环几何（不认数字），按半径从大到小、同心去重；坐标对应输入图像。
+        抓放前单目标对准用：夹着物料时数字可能被挡住，但外环仍看得到。"""
+        if frame is None or frame.size == 0:
+            return []
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        if gray.dtype != np.uint8:
+            raise ValueError("输入图像须为 uint8")
+        return self._geometries(gray)
+
     def detect_all(self, frame, all_targets=False):
         """默认只识别最大圆；all_targets=True 用于比赛三圆环，坐标对应输入图像。"""
         self.target_circle = None
@@ -321,6 +331,10 @@ class CircleDigitRecognizer:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         if gray.dtype != np.uint8:
             raise ValueError("输入图像须为 uint8")
+        unique = self._geometries(gray)
+        return self._read_digits(gray, unique if all_targets else unique[:1])
+
+    def _geometries(self, gray):
         h, w = gray.shape
         base_scale = min(1.0, self.cfg.max_side / max(h, w))
         candidates = []
@@ -364,8 +378,11 @@ class CircleDigitRecognizer:
             unique.append(item)
             if len(unique) >= self.cfg.max_candidates:
                 break
+        return unique
+
+    def _read_digits(self, gray, geometries):
         results = []
-        for geometry in (unique if all_targets else unique[:1]):
+        for geometry in geometries:
             x, y = geometry['center']
             r, support = geometry['radius'], geometry['circle_support']
             self.target_circle = dict(geometry, center=(round(x), round(y)))

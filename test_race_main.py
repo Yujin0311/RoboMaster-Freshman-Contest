@@ -137,6 +137,7 @@ class RaceTests(unittest.TestCase):
         import cv2
         import lab_diagnostic_main as lab
         self.config['obstacle']['camera_to_front_mm'] = 30
+        self.config['obstacle']['x_max'] = None   # 方块在画面右侧 33%，这里只测测距
         self.assertEqual(self.config['obstacle']['color_space'], 'LAB')
         vision = Vision(self.config)
         # 真实图像分割：分别检测红/黄，核对LAB测距结果换算到车头毫米距离。
@@ -156,6 +157,121 @@ class RaceTests(unittest.TestCase):
                     self.assertGreater(result[2], 0)
                     self.assertGreater(result[3], 0)
         self.assertIsNone(vision.obstacle(np.zeros((720, 1280, 3), np.uint8)))
+
+    def test_obstacle_beside_track_is_ignored(self):
+        import cv2
+        self.config['obstacle']['camera_to_front_mm'] = 30
+        vision = Vision(self.config)
+        image = np.zeros((720, 1280, 3), np.uint8)
+        patch_lab = np.full((100, 100, 3), (160, 190, 170), np.uint8)
+        image[300:400, 800:900] = cv2.cvtColor(patch_lab, cv2.COLOR_LAB2BGR)   # x 偏 +33%
+        self.assertIsNone(vision.obstacle(image))
+        image[:] = 0
+        image[300:400, 600:700] = cv2.cvtColor(patch_lab, cv2.COLOR_LAB2BGR)   # 正前方
+        self.assertIsNotNone(vision.obstacle(image))
+
+    # ---- 12-11 电控追加：抓放前单目标对准（STATUS flags bit5） ----
+    def test_align_one_sends_nearest_single_target(self):
+        self.link.bc_ready.return_value = True
+        self.link.status['flags'] = 1 | 0x20
+        self.vision.single.return_value = (800, 360, 100)
+        self.process()
+        self.vision.tray.assert_not_called()
+        self.link.map.assert_not_called()
+        self.assertEqual(self.link.target.call_args.args, (1, 2500, 0, 100))
+        self.assertEqual(self.link.target.call_args.kwargs['target_id'], 0)
+
+    def test_align_one_nothing_seen_sends_zero_confidence(self):
+        self.link.bc_ready.return_value = True
+        self.link.status['flags'] = 1 | 0x20
+        self.vision.single.return_value = None
+        self.process()
+        self.assertEqual(self.link.target.call_args.args, (1, 0, 0, 0))
+        self.assertEqual(self.link.target.call_args.kwargs['target_id'], 0)
+
+    def test_single_material_picks_nearest_to_center(self):
+        vision = Vision(self.config)
+        contour = np.array([[[0, 0]], [[20, 0]], [[20, 40]], [[0, 40]]])
+        vision.colors.detect = Mock(return_value={
+            'A': {'contours': [contour + [100, 300]]},
+            'B': {'contours': [contour + [630, 330]]}, 'C': {'contours': [contour + [1100, 300]]}})
+        self.assertEqual(vision.single(self.frame, 1), (640.5, 350.5, 100))
+
+    def test_single_ring_falls_back_to_geometry_when_digit_hidden(self):
+        vision = Vision(self.config)
+        vision.digits = Mock()
+        vision.digits.detect_all.return_value = []
+        vision.digits.ring_geometries.return_value = [dict(center=(700, 300), radius=40),
+                                                      dict(center=(200, 300), radius=40)]
+        self.assertEqual(vision.single(self.frame, 2), (700, 300, 70))
+
+    def test_single_ring_real_geometry(self):
+        import cv2
+        vision = Vision(self.config)
+        image = np.full((720, 1280, 3), 255, np.uint8)
+        for r, c in ((95, (255, 0, 0)), (75, (0, 255, 0)), (53, (0, 0, 255))):
+            cv2.circle(image, (700, 380), r, c, 4)
+        cv2.circle(image, (700, 380), 25, (200, 120, 0), -1)     # 夹着的物料挡住数字
+        found = vision.single(image, 2)
+        self.assertIsNotNone(found)
+        self.assertLess(np.hypot(found[0] - 700, found[1] - 380), 6)
+        self.assertGreaterEqual(found[2], 60)
+
+    # ---- AprilTag 停车 ----
+    def tag_ready(self, stop_y=0.6):
+        self.config['apriltag']['zones']['2']['stop_y'] = stop_y
+        self.vision.tags = Mock(available=True)
+
+    def test_apriltag_zone_triggers_at_calibrated_row(self):
+        self.tag_ready()
+        self.vision.zone_tags.return_value = {0: (640, 0.50 * 720, 60)}
+        self.process()
+        self.link.zone.assert_not_called()
+        self.vision.tray.assert_not_called()          # 就位前不跑料盘识别，省时间
+        self.vision.zone_tags.return_value = {0: (640, 0.59 * 720, 60)}
+        self.process()
+        self.link.zone.assert_called_once_with(2, True)
+
+    def test_apriltag_other_zone_or_out_of_range_ignored(self):
+        self.tag_ready()
+        self.config['apriltag']['zones']['2']['x_range'] = [0.3, 0.7]
+        self.vision.zone_tags.return_value = {1: (640, 700, 60), 0: (100, 700, 60)}
+        self.process()
+        self.link.zone.assert_not_called()
+
+    def test_uncalibrated_tag_falls_back_to_tray_window(self):
+        self.vision.tags = Mock(available=True)
+        self.config['zones']['2']['stop_window'] = [0, 0, 1, 1]
+        self.process()
+        self.link.zone.assert_called_once_with(2, True)
+
+    def test_real_apriltag_detection(self):
+        import cv2
+        from apriltag_zone import TagDetector
+        detector = TagDetector()
+        if not detector.available:
+            self.skipTest(detector.error)
+        marker = cv2.aruco.generateImageMarker(
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), 1, 160)
+        image = np.full((720, 1280), 255, np.uint8)
+        image[400:560, 300:460] = marker
+        tags = detector.detect(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR))
+        self.assertIn(1, tags)
+        self.assertLess(np.hypot(tags[1][0] - 380, tags[1][1] - 480), 2)
+
+    # ---- 台架连续扫码 ----
+    def test_bench_task_cleared_allows_rescan(self):
+        self.link.status['request'] = 1
+        self.controller.started = True
+        self.controller.qr = Mock()
+        self.link.status['flags'] = 0
+        with patch('race_main.detect_qr_codes', return_value=(['321+123'], None)):
+            self.controller.start_sent_at = time.monotonic()    # 刚发过 START：不复位
+            self.process()
+            self.link.start.assert_not_called()
+            self.controller.start_sent_at -= 2
+            self.process()
+        self.link.start.assert_called_once_with('321+123')
 
 
 if __name__ == '__main__':

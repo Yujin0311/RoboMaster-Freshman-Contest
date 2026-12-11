@@ -1,11 +1,12 @@
 {
-  "camera": 1,
+  "camera": 0,
   "port": "/dev/serial0",
   "frame_size": [1280, 720],
   "obstacle": {
     "color_space": "LAB",
     "near_mm": 250,
     "camera_to_front_mm": 105,
+    "x_max": 3000,
     "optical": {},
     "lab": {
       "Red": [[[40, 165, 140], [255, 255, 220]]],
@@ -26,6 +27,14 @@
     }
   },
   "zones": {"2": {"stop_window": null}, "3": {"stop_window": null}},
+  "apriltag": {
+    "family": "tag36h11",
+    "lead": 0.02,
+    "zones": {
+      "2": {"id": 0, "stop_y": null, "x_range": [0.0, 1.0]},
+      "3": {"id": 1, "stop_y": null, "x_range": [0.0, 1.0]}
+    }
+  },
   "digits": {"max_side": 640, "scales": [1.0], "rotations": [0]},
   "lane": {}
 }

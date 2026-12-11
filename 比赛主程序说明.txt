@@ -74,3 +74,19 @@ C区三层同心环按中心合并，MAP继续按画面从左到右输出实际�
 D区双线相距350mm；现有request=5仅预览，无已约定的LANE载荷，未实现车身自主寻路控制。
 截图尺寸为场地尺寸，不能直接当像素比例；需相机外参/地面标定后才能换算毫米。
 本次59项单元测试通过；未做摄像头、树莓派和实车验收。旧交付目录/压缩包未同步。
+
+2026-12-11 电控追加（Coders 电控直接修改，分支 coders-electrical-20261211）：
+1. B/C 停车改用 AprilTag（tag36h11，B 区 ID0、C 区 ID1）：新文件 apriltag_zone.py。
+   race_config.json 新增 apriltag 段；stop_y 为 null 时不启用，退回料盘 stop_window。
+   标定：车摆在停车点，停掉服务后运行 python3 calib_zone.py --zone 2（C 区 --zone 3），自动写 stop_y。
+   就位前只跑 tag 检测（约几 ms），不再跑料盘/数字识别。tag 打印页和贴放位置由电控提供。
+   兼容 apt OpenCV 4.6（cv2.aruco 旧接口）与 4.7+；都没有时可 pip install pupil-apriltags。
+2. 抓/放前单目标对准：固件横移到某个位置后 STATUS flags bit5=1，本程序改发离画面中心最近的
+   一个物料（B）/ 圆环（C）的 TARGET，id=0；画面中心即夹爪中心。圆环数字被夹着的物料挡住时
+   只用圆环几何（circle_digit 新增 ring_geometries），置信度 70。看不到时发 conf=0。
+3. A 区：obstacle.x_max=3000，只报画面中心左右 30% 内的方块（推到路边的不再误报）。
+4. 台架：flags bit0 回到 0（固件 VT1 清任务）超过 1.5s 后允许重新扫码，可连续测多张二维码。
+5. camera 默认改为 0（与服务启动参数一致）。
+6. --preview 画面上标出 tag 编号和归一化 y、画面中心十字。
+单元测试：python -m unittest test_pi_link test_race_main test_autostart test_vision_control（70 项通过，
+含真实 AprilTag 识别和夹着物料时的圆环识别；未在树莓派和实车上验证）。
