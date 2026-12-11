@@ -18,6 +18,9 @@ import lab_diagnostic_main as lab_obstacle
 from color_recognition_demo import ColorDetector
 from circle_digit import CircleDigitRecognizer, Config
 from dual_lane_detection import DualLaneDetector, LaneConfig
+from apriltag_zone import TagDetector, zone_reached
+
+FLAG_TASK, FLAG_ALIGN_ONE = 0x01, 0x20   # STATUS.flags：bit0 已收到任务；bit5 正在对准单个目标（固件 v2.3）
 
 
 def load_config(path):
@@ -31,6 +34,18 @@ def load_config(path):
     if mapping is not None and (set(mapping) != {'A', 'B', 'C'}
                                or sorted(mapping.values()) != [1, 2, 3]):
         raise ValueError('protocol_ids 必须为 A/B/C 到 1/2/3 的一一映射，或 null')
+    config['obstacle'].setdefault('x_max', None)
+    tag_cfg = config.setdefault('apriltag', None)
+    if tag_cfg is not None:
+        tag_cfg.setdefault('family', 'tag36h11')
+        tag_cfg.setdefault('lead', 0.02)
+        for key, zone in tag_cfg['zones'].items():
+            if key not in ('2', '3'):
+                raise ValueError('apriltag.zones 只能是 "2"（B 区）或 "3"（C 区）')
+            zone.setdefault('stop_y', None)
+            zone.setdefault('x_range', [0.0, 1.0])
+            if zone['stop_y'] is not None and not 0 < zone['stop_y'] < 1:
+                raise ValueError('apriltag stop_y 必须是 0~1 的归一化坐标或 null')
     for zone in config['zones'].values():
         rect = zone['stop_window']
         if rect is not None and (len(rect) != 4 or not
@@ -49,6 +64,8 @@ class Vision:
         self.digits = None  # 扫码阶段不生成数字模板，缩短启动时间。
         self.lanes = DualLaneDetector(LaneConfig(**config['lane']))
         self.kernel = np.ones((3, 3), np.uint8)
+        tag_cfg = config.get('apriltag')
+        self.tags = TagDetector(tag_cfg['family']) if tag_cfg else None
 
     def obstacle(self, frame):
         cfg = self.config['obstacle']
@@ -94,6 +111,9 @@ class Vision:
                 distance = round(cm * 10 - cfg['camera_to_front_mm'])
                 if 0 <= distance <= 65535:
                     x, _ = pixel_offset(*detection.box.mean(axis=0), frame.shape[1], frame.shape[0])
+                    # 推到路边的方块仍在画面里且离得近，只报赛道正前方的。
+                    if cfg['x_max'] is not None and abs(x) > cfg['x_max']:
+                        continue
                     found.append((1 if name == 'Red' else 2,
                                   distance <= cfg['near_mm'], distance, x))
         return min(found, key=lambda item: item[2]) if found else None
@@ -132,11 +152,38 @@ class Vision:
         center = tuple(np.mean(points, axis=0)) if points else None
         return values, center, confidence
 
+    def single(self, frame, kind):
+        """抓 / 放前单目标对准：离画面中心最近的一个物料（kind 1）或圆环（kind 2）。
+        画面中心就是夹爪中心。返回 (像素 x, 像素 y, 置信度) 或 None。"""
+        h, w = frame.shape[:2]
+        points = []
+        if kind == 1:
+            for result in self.colors.detect(frame).values():
+                for contour in result['contours']:
+                    x, y, cw, ch = cv2.boundingRect(contour)
+                    points.append((x + cw / 2, y + ch / 2, 100))
+        else:
+            if self.digits is None:
+                self.digits = CircleDigitRecognizer(Config(**self.config['digits']))
+            for result in self.digits.detect_all(frame, all_targets=True):
+                points.append((*result['center'], round(result['confidence'] * 100)))
+            if not points:
+                # 夹着物料时数字常被挡住，只用圆环几何；置信度给 70（固件 <60 当没看到）。
+                for geometry in self.digits.ring_geometries(frame):
+                    points.append((*geometry['center'], 70))
+        if not points:
+            return None
+        return min(points, key=lambda p: (p[0] - w / 2) ** 2 + (p[1] - h / 2) ** 2)
+
+    def zone_tags(self, frame):
+        return self.tags.detect(frame) if self.tags is not None and self.tags.available else {}
+
 
 class RaceController:
     def __init__(self, link, vision, config):
         self.link, self.vision, self.config = link, vision, config
         self.started = False
+        self.start_sent_at = float('-inf')
         self.next_due = {}
         self.warning_at = 0
         self.qr = cv2.QRCodeDetector()
@@ -166,8 +213,13 @@ class RaceController:
         status = self.status()
         if status is None:
             return
-        self.started |= bool(status['flags'] & 1)
+        self.started |= bool(status['flags'] & FLAG_TASK)
         request = status['request']
+        if (request == 1 and self.started and not status['flags'] & FLAG_TASK
+                and time.monotonic() - self.start_sent_at > 1.5):
+            # 台架 VT1 会清掉任务（flags bit0 回 0），允许扫下一张；
+            # 刚发 START 后 1.5s 内 STATUS 可能还没更新，不复位，避免重复 START。
+            self.started = False
         if request == 1 and not self.started:
             try:
                 texts, _ = detect_qr_codes(self.qr, frame)
@@ -181,6 +233,7 @@ class RaceController:
                 if self.current(1, captured_at, max_age=None):
                     # ACK 丢失时不盲目重复 START，由新 STATUS 判断任务是否已接收。
                     try:
+                        self.start_sent_at = time.monotonic()
                         self.link.start(text)
                         self.started = True
                     except (TimeoutError, CommandRejected) as exc:
@@ -192,28 +245,69 @@ class RaceController:
             if result and self.current(request, captured_at) and self.due('obstacle', 0.1):
                 self.link.obstacle(*result)
         elif request in (3, 4):
-            kind = request - 2
-            values, center, confidence = self.vision.tray(frame, kind)
-            if not self.current(request, captured_at):
-                now = time.monotonic()
-                if now - captured_at >= 0.2 and now - self.warning_at >= 5:
-                    self.link.log(f'VISION request={request} 识别耗时超过200ms，丢弃旧帧；请调整识别配置')
-                    self.warning_at = now
-                return
-            if self.link.bc_ready(kind):
-                if len(values) == 3:
-                    self.link.map(kind, values, captured_at=captured_at)
-                dx, dy = pixel_offset(*center, frame.shape[1], frame.shape[0]) if center else (0, 0)
-                self.link.target(kind, dx, dy, confidence if center else 0, captured_at=captured_at)
-            elif center:
-                rect = self.config['zones'][str(kind + 1)]['stop_window']
-                x, y = center[0] / frame.shape[1], center[1] / frame.shape[0]
-                if rect and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] and self.due('zone', 0.1):
-                    self.link.zone(kind + 1, True)
+            self.process_tray(frame, captured_at, request, status)
         elif request == 5:
             # 固件自行循迹；接入双线检测用于预览，不猜未提供的 LANE 载荷。
             preview, _ = self.vision.lanes.process(frame)
             frame[:] = cv2.resize(preview, (frame.shape[1], frame.shape[0]))
+
+
+    def stale(self, request, captured_at):
+        if self.current(request, captured_at):
+            return False
+        now = time.monotonic()
+        if now - captured_at >= 0.2 and now - self.warning_at >= 5:
+            self.link.log(f'VISION request={request} 识别耗时超过200ms，丢弃旧帧；请调整识别配置')
+            self.warning_at = now
+        return True
+
+    def tag_zone(self, kind):
+        """该区用 AprilTag 停车且已标定时返回其配置，否则 None（退回料盘停车窗口）。"""
+        tag_cfg = self.config.get('apriltag')
+        zone = tag_cfg['zones'].get(str(kind + 1)) if tag_cfg else None
+        if (zone is None or zone['stop_y'] is None or self.vision.tags is None
+                or not self.vision.tags.available):
+            return None
+        return zone
+
+    def process_tray(self, frame, captured_at, request, status):
+        kind = request - 2
+        height, width = frame.shape[:2]
+        if self.link.bc_ready(kind):
+            if status['flags'] & FLAG_ALIGN_ONE:
+                found = self.vision.single(frame, kind)
+                if self.stale(request, captured_at):
+                    return
+                if found is None:
+                    self.link.target(kind, 0, 0, 0, target_id=0, captured_at=captured_at)
+                else:
+                    dx, dy = pixel_offset(found[0], found[1], width, height)
+                    self.link.target(kind, dx, dy, found[2], target_id=0, captured_at=captured_at)
+                return
+            values, center, confidence = self.vision.tray(frame, kind)
+            if self.stale(request, captured_at):
+                return
+            if len(values) == 3:
+                self.link.map(kind, values, captured_at=captured_at)
+            dx, dy = pixel_offset(*center, width, height) if center else (0, 0)
+            self.link.target(kind, dx, dy, confidence if center else 0, captured_at=captured_at)
+            return
+        zone = self.tag_zone(kind)
+        if zone is not None:
+            tags = self.vision.zone_tags(frame)
+            if self.stale(request, captured_at):
+                return
+            if (zone_reached(tags, zone, width, height, self.config['apriltag']['lead'])
+                    and self.due('zone', 0.1)):
+                self.link.zone(kind + 1, True)
+            return
+        values, center, confidence = self.vision.tray(frame, kind)
+        if self.stale(request, captured_at) or center is None:
+            return
+        rect = self.config['zones'][str(kind + 1)]['stop_window']
+        x, y = center[0] / width, center[1] / height
+        if rect and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] and self.due('zone', 0.1):
+            self.link.zone(kind + 1, True)
 
 
 class LatestCamera:
@@ -291,6 +385,12 @@ def main():
                                  ('C 停车窗口', config['zones']['3']['stop_window'])]:
                 if value is None:
                     link.log(f'CONFIG 尚未标定：{label}；对应发送功能未启用')
+            if vision.tags is not None:
+                if not vision.tags.available:
+                    link.log(f'APRILTAG 不可用：{vision.tags.error}；B/C 停车改用料盘停车窗口')
+                for zone_id, zone in config['apriltag']['zones'].items():
+                    if zone['stop_y'] is None:
+                        link.log(f'CONFIG 尚未标定：区{zone_id} AprilTag stop_y（python3 calib_zone.py --zone {zone_id}）')
             camera = open_camera(camera_id)
             width, height = config['frame_size']
             camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
@@ -304,6 +404,12 @@ def main():
                 frame = vision.undistorter.apply(frame)
                 controller.process(frame, captured_at)
                 if args.preview and not args.headless:
+                    for tag_id, (x, y, side) in vision.zone_tags(frame).items():
+                        cv2.circle(frame, (round(x), round(y)), max(4, round(side / 2)), (0, 255, 255), 2)
+                        cv2.putText(frame, 'tag%d y=%.3f' % (tag_id, y / frame.shape[0]),
+                                    (round(x) + 8, round(y)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                    h, w = frame.shape[:2]
+                    cv2.drawMarker(frame, (w // 2, h // 2), (0, 0, 255), cv2.MARKER_CROSS, 40, 2)
                     cv2.imshow('Race vision', frame)
                     if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
                         break
